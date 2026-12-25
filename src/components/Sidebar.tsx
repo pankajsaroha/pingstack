@@ -20,6 +20,7 @@ import {
 import { LogoIcon } from './Logo';
 import { ThemeToggle } from './ThemeToggle';
 import { setSupabaseSession } from '@/lib/db';
+import { clearUserInvitationsCache } from '@/lib/user-invitations-client';
 import { useTenant } from '@/context/tenant-context';
 import { useCallback } from 'react';
 
@@ -52,6 +53,7 @@ export function Sidebar({
   const userEmail = tenant?.user_email || tenant?.user_name || 'Active Session';
 
   const handleLogout = useCallback(async () => {
+    clearUserInvitationsCache();
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
     await setSupabaseSession(null);
     window.location.replace('/login');
@@ -151,6 +153,7 @@ export function Sidebar({
         {isAdmin && !isCollapsed && (
           <Link
             href="/admin"
+            prefetch={false}
             className="flex items-center justify-between px-3 py-2 bg-zinc-50 dark:bg-zinc-900/60 hover:bg-zinc-100 dark:hover:bg-zinc-900 border border-zinc-200 dark:border-zinc-800/60 rounded-lg text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
           >
             <span className="truncate font-semibold">Open Admin Portal</span>
@@ -160,6 +163,7 @@ export function Sidebar({
         {isAdmin && isCollapsed && (
           <Link
             href="/admin"
+            prefetch={false}
             title="Open Admin Portal"
             className="w-10 h-10 flex items-center justify-center rounded-lg bg-zinc-50 dark:bg-zinc-900/60 hover:bg-zinc-100 dark:hover:bg-zinc-900 border border-zinc-200 dark:border-zinc-800/60 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
           >
@@ -171,6 +175,7 @@ export function Sidebar({
         {!isCollapsed && (
           <Link
             href="/settings"
+            prefetch={false}
             onClick={() => onItemClick?.('/settings')}
             className={`flex items-center justify-between px-3 py-1.5 bg-zinc-50 dark:bg-zinc-900/60 hover:bg-zinc-100 dark:hover:bg-zinc-900 border border-zinc-200 dark:border-zinc-800/60 rounded-lg text-xs font-medium ${
               pathname === '/settings'
@@ -187,6 +192,7 @@ export function Sidebar({
         {isCollapsed && (
           <Link
             href="/settings"
+            prefetch={false}
             onClick={() => onItemClick?.('/settings')}
             title="Settings"
             className="w-10 h-10 flex items-center justify-center rounded-lg bg-zinc-50 dark:bg-zinc-900/60 hover:bg-zinc-100 dark:hover:bg-zinc-900 border border-zinc-200 dark:border-zinc-800/60 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
@@ -232,6 +238,7 @@ export function Sidebar({
           <div className="flex items-center justify-between px-1 pt-1 text-[10px] text-zinc-400">
             <Link 
               href="/install" 
+              prefetch={false}
               onClick={() => onItemClick?.('/install')}
               className="hover:text-indigo-600 dark:hover:text-indigo-400 font-medium transition-colors"
             >
@@ -239,6 +246,7 @@ export function Sidebar({
             </Link>
             <Link 
               href="/privacy" 
+              prefetch={false}
               onClick={() => onItemClick?.('/privacy')}
               className="hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors"
             >

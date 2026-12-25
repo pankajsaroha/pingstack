@@ -1,6 +1,6 @@
 import webPush from 'web-push';
 import { db } from '@/lib/db';
-import { connection, notificationQueue } from '@/lib/queue';
+import { connection, isRedisReady, notificationQueue, scanRedisKeys } from '@/lib/queue';
 
 // VAPID keys configuration
 export const VAPID_PUBLIC_KEY = 
@@ -24,10 +24,10 @@ try {
  * Uses Redis TTL keys with format `presence:tenant:${tenantId}:${tabId}`.
  */
 export async function hasActiveWorkspaceSession(tenantId: string): Promise<boolean> {
-  if (!tenantId) return false;
+  if (!tenantId || !isRedisReady(connection)) return false;
   try {
-    const keys = await connection.keys(`presence:tenant:${tenantId}:*`);
-    return keys && keys.length > 0;
+    const keys = await scanRedisKeys(`presence:tenant:${tenantId}:*`, connection);
+    return keys.length > 0;
   } catch (err) {
     console.error('[Presence] Failed to check active presence keys:', err);
     return false;
@@ -39,7 +39,7 @@ export async function hasActiveWorkspaceSession(tenantId: string): Promise<boole
  * TTL is 45 seconds to gracefully expire if browser closes or connection drops.
  */
 export async function recordWorkspaceHeartbeat(tenantId: string, tabId: string): Promise<void> {
-  if (!tenantId || !tabId) return;
+  if (!tenantId || !tabId || !isRedisReady(connection)) return;
   try {
     const key = `presence:tenant:${tenantId}:${tabId}`;
     await connection.set(key, 'active', 'EX', 45);
@@ -52,7 +52,7 @@ export async function recordWorkspaceHeartbeat(tenantId: string, tabId: string):
  * Remove active session presence on explicit logout or tab unload.
  */
 export async function removeWorkspacePresence(tenantId: string, tabId: string): Promise<void> {
-  if (!tenantId || !tabId) return;
+  if (!tenantId || !tabId || !isRedisReady(connection)) return;
   try {
     const key = `presence:tenant:${tenantId}:${tabId}`;
     await connection.del(key);
@@ -95,8 +95,8 @@ export async function enqueueInboundMessagePushNotification(params: InboundNotif
       jobId,
       timestamp: new Date().toISOString(),
     }));
-  } catch (err: any) {
-    console.warn('[Push Queue Warning] Failed to enqueue push job to Redis, attempting direct non-blocking dispatch:', err?.message || err);
+  } catch (err: unknown) {
+    console.warn('[Push Queue Warning] Failed to enqueue push job to Redis, attempting direct non-blocking dispatch:', err instanceof Error ? err.message : err);
     // Graceful fallback: attempt direct delivery if queue push threw
     sendInboundMessagePushNotification(params).catch(() => null);
   }
@@ -177,7 +177,7 @@ export async function sendInboundMessagePushNotification({
           .select('contact_id, unread_count')
           .eq('tenant_id', tenantId);
         if (unreadRows && unreadRows.length > 0) {
-          unreadConversationCount = unreadRows.filter((r: any) => (r.unread_count || 0) > 0).length;
+          unreadConversationCount = unreadRows.filter((r: { unread_count?: number | null }) => (r.unread_count || 0) > 0).length;
         }
       } catch (countErr) {
         console.warn('[WebPush] Error fetching unread count for badge:', countErr);
@@ -262,9 +262,10 @@ export async function sendInboundMessagePushNotification({
             apnsId,
             timestamp: new Date().toISOString(),
           }));
-        } catch (err: any) {
-          const statusCode = err?.statusCode || 500;
-          const apnsId = err?.headers ? err.headers['apns-id'] : undefined;
+        } catch (err: unknown) {
+          const pushErr = err as { statusCode?: number; headers?: Record<string, string>; message?: string };
+          const statusCode = pushErr?.statusCode || 500;
+          const apnsId = pushErr?.headers ? pushErr.headers['apns-id'] : undefined;
 
           console.error(JSON.stringify({
             event: 'push_notification_dispatch',
@@ -275,7 +276,7 @@ export async function sendInboundMessagePushNotification({
             endpointHost,
             result: 'failure',
             providerStatus: statusCode,
-            providerResponse: err?.message || 'Unknown push error',
+            providerResponse: pushErr?.message || 'Unknown push error',
             apnsId,
             timestamp: new Date().toISOString(),
           }));

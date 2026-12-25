@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import { getTenantServer } from '@/lib/server/tenant';
 import { getConversationsServer, getInitialMessagesServer } from '@/lib/server/chat';
+import { isFeatureAllowed } from '@/lib/limits';
 import InboxClient from './_components/InboxClient';
 
 export default async function InboxPage() {
@@ -23,6 +24,9 @@ export default async function InboxPage() {
     redirect('/login');
   }
 
+  // Evaluate canonical server-side teams entitlement without extra DB query
+  const teamsEnabled = await isFeatureAllowed(tenantId, 'teams', tenant);
+
   // Pre-load first page of messages for initial selected conversation so chat renders with list
   const firstContactId = conversations.length > 0 ? conversations[0].contact.id : null;
   const initialMessages = firstContactId
@@ -37,6 +41,7 @@ export default async function InboxPage() {
       initialTemplates={[]}
       initialTeams={[]}
       initialMembers={[]}
+      teamsEnabled={teamsEnabled}
       tenant={tenant}
     />
   );

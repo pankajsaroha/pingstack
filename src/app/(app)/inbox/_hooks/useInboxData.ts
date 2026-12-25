@@ -1,8 +1,19 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { dbPublic } from '@/lib/db';
 import { getRealtimeToken } from '@/lib/realtime-token';
+import { isFeatureAllowedForPlan } from '@/lib/plans';
+import {
+  type ConversationMessage,
+  type MessagesState,
+  isResponseCurrent,
+  mergePaginatedMessages,
+  mergePolledMessages,
+  messageMatchesConversation,
+  normalizePhoneDigits,
+  resolvePolledUnreadCount,
+} from './inbox-state-helpers';
 
 interface UseInboxDataProps {
   initialConversations: any[];
@@ -11,6 +22,7 @@ interface UseInboxDataProps {
   initialTemplates: any[];
   initialTeams?: any[];
   initialMembers?: any[];
+  teamsEnabled?: boolean;
   tenant: any;
 }
 
@@ -21,12 +33,19 @@ export function useInboxData({
   initialTemplates,
   initialTeams = [],
   initialMembers = [],
+  teamsEnabled,
   tenant,
 }: UseInboxDataProps) {
+  const initialContactId = initialConversations.length > 0 ? initialConversations[0].contact.id : null;
+
   // ── Data states ──────────────────────────────────────────────────
   const [conversations, setConversations] = useState<any[]>(initialConversations);
   const [allContacts, setAllContacts] = useState<any[]>(initialContacts);
-  const [messages, setMessages] = useState<any[]>(initialMessages);
+  // Conversation-bound messages state: messages are always paired with the exact contactId they belong to
+  const [messagesState, setMessagesState] = useState<MessagesState>({
+    contactId: initialContactId,
+    items: initialMessages,
+  });
   const [templates, setTemplates] = useState<any[]>(initialTemplates);
   const [teams, setTeams] = useState<any[]>(initialTeams);
   const [members, setMembers] = useState<any[]>(initialMembers);
@@ -45,9 +64,7 @@ export function useInboxData({
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
 
   // ── Chat states ──────────────────────────────────────────────────
-  const [activeContactId, setActiveContactId] = useState<string | null>(
-    initialConversations.length > 0 ? initialConversations[0].contact.id : null
-  );
+  const [activeContactId, setActiveContactId] = useState<string | null>(initialContactId);
   const [searchQuery, setSearchQuery] = useState('');
   const [newMessage, setNewMessage] = useState('');
   const [windowError, setWindowError] = useState(false);
@@ -56,16 +73,31 @@ export function useInboxData({
   const [showTemplates, setShowTemplates] = useState(false);
   const [selectedMessageIds, setSelectedMessageIds] = useState<Set<string>>(new Set());
 
+  // Derived messages strictly scoped to the currently active conversation
+  const messages = useMemo(
+    () => (messagesState.contactId === activeContactId ? messagesState.items : []),
+    [messagesState, activeContactId]
+  );
+  const messagesContactId = messagesState.contactId;
+
   // ── Refs ─────────────────────────────────────────────────────────
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const chatContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fetchSeqRef = useRef<number>(0);
+  const activeFetchAbortRef = useRef<AbortController | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const pollMessagesAbortRef = useRef<AbortController | null>(null);
   const initialSelectionMade = useRef(initialConversations.length > 0);
   const initialMessagesLoadedRef = useRef<boolean>(
-    initialMessages.length > 0 && initialConversations.length > 0 && initialConversations[0]?.contact?.id === (initialConversations.length > 0 ? initialConversations[0].contact.id : null)
+    initialMessages.length > 0 && initialContactId !== null
   );
   const activeContactIdRef = useRef<string | null>(activeContactId);
+  const conversationsRef = useRef<any[]>(conversations);
+  const showChatOnMobileRef = useRef<boolean>(showChatOnMobile);
+  const loadingMessagesRef = useRef<boolean>(loadingMessages);
+  const inFlightReadsRef = useRef<Set<string>>(new Set());
+  const confirmedReadAtRef = useRef<Map<string, number>>(new Map());
   const pendingAssignmentsRef = useRef<Map<string, {
     assignment: any;
     sequence: number;
@@ -73,10 +105,56 @@ export function useInboxData({
   }>>(new Map());
   const assignmentSeqRef = useRef<number>(0);
 
-  // Sync ref
+  // Keep synchronous refs updated
   useEffect(() => {
     activeContactIdRef.current = activeContactId;
   }, [activeContactId]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  useEffect(() => {
+    showChatOnMobileRef.current = showChatOnMobile;
+  }, [showChatOnMobile]);
+
+  useEffect(() => {
+    loadingMessagesRef.current = loadingMessages;
+  }, [loadingMessages]);
+
+  // Abort any in-flight message/pagination/poll requests on unmount
+  useEffect(() => {
+    return () => {
+      activeFetchAbortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+      pollMessagesAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Centralized conversation transition: synchronously invalidates & aborts all prior in-flight requests
+  const transitionToConversation = useCallback((nextContactId: string | null) => {
+    activeFetchAbortRef.current?.abort();
+    activeFetchAbortRef.current = null;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    pollMessagesAbortRef.current?.abort();
+    pollMessagesAbortRef.current = null;
+
+    fetchSeqRef.current += 1;
+    activeContactIdRef.current = nextContactId;
+    prevContactIdRef.current = null;
+    messagesRef.current = [];
+    hasMoreRef.current = true;
+    loadingMoreRef.current = false;
+    loadingMessagesRef.current = Boolean(nextContactId);
+
+    setActiveContactId(nextContactId);
+    setMessagesState({ contactId: nextContactId, items: [] });
+    setHasMore(true);
+    setLoadingMore(false);
+    setLoadingMessages(Boolean(nextContactId));
+    setSelectedMessageIds(new Set());
+  }, []);
 
   // Sync active conversation with current filter transition
   useEffect(() => {
@@ -95,11 +173,10 @@ export function useInboxData({
 
     const stillVisible = filtered.some(c => c.contact?.id === activeContactId);
     if (!stillVisible) {
-      setActiveContactId(null);
-      setMessages([]);
+      transitionToConversation(null);
       setShowChatOnMobile(false);
     }
-  }, [activeFilter, activeTeamId, conversations, tenant?.user_id, activeContactId]);
+  }, [activeFilter, activeTeamId, conversations, tenant?.user_id, activeContactId, transitionToConversation]);
 
   // Gracefully reset team filter if activeTeamId is no longer in authorized teams list
   useEffect(() => {
@@ -112,7 +189,7 @@ export function useInboxData({
   }, [teams, activeFilter, activeTeamId]);
 
   // ── Message & Pagination State Refs (prevents dependency recreation loops) ──
-  const messagesRef = useRef(messages);
+  const messagesRef = useRef<ConversationMessage[]>(messages);
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
@@ -134,36 +211,101 @@ export function useInboxData({
     messagesEndRef.current?.scrollIntoView({ behavior });
   }, []);
 
-  // ── Mark as read helper ──────────────────────────────────────────
-  const markAsRead = useCallback(async (contactId: string) => {
+  // Helper: is the chat thread actually visible to the user (not background tab or closed mobile drawer)?
+  const isThreadCurrentlyVisible = useCallback(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    if (document.visibilityState !== 'visible') return false;
+    const isDesktop = window.innerWidth >= 768;
+    return isDesktop || showChatOnMobileRef.current;
+  }, []);
+
+  // ── Mark as read helper (waits for backend confirmation, deduplicated, visibility-aware) ──
+  const markAsRead = useCallback(async (contactId: string, options?: { force?: boolean }) => {
+    if (!contactId) return;
+    if (!isThreadCurrentlyVisible()) return;
+    if (inFlightReadsRef.current.has(contactId)) return;
+
+    const targetConv = conversationsRef.current.find(c => c.contact?.id === contactId);
+    const hasUnread = (targetConv?.unreadCount || 0) > 0;
+    if (!options?.force && !hasUnread) {
+      return;
+    }
+
+    inFlightReadsRef.current.add(contactId);
     try {
-      // Optimistically clear unread count for this conversation in Inbox list
-      setConversations(prev => prev.map(c => c.contact.id === contactId ? { ...c, unreadCount: 0 } : c));
-
-      // Dispatch global event for Sidebar / TenantContext
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('pingstack:conversation-read', { detail: { contactId } }));
-      }
-
-      await fetch(`/api/chat/${contactId}/read`, {
+      const res = await fetch(`/api/chat/${encodeURIComponent(contactId)}/read`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'x-tenant-id': tenant?.id || '' },
       });
+
+      if (!res.ok) {
+        console.error('[markAsRead] Backend mark-as-read failed with status:', res.status);
+        return;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      const confirmedAt = Date.now();
+      confirmedReadAtRef.current.set(contactId, confirmedAt);
+      if (data?.contactId && data.contactId !== contactId) {
+        confirmedReadAtRef.current.set(data.contactId, confirmedAt);
+      }
+
+      // Clear unread count ONLY after backend confirms the DB update succeeded
+      setConversations(prev =>
+        prev.map(c =>
+          c.contact.id === contactId || (data?.contactId && c.contact.id === data.contactId)
+            ? { ...c, unreadCount: 0 }
+            : c
+        )
+      );
+
+      // Update global Sidebar / PWA badge without blind decrement before DB confirmation
+      const phoneKey =
+        data?.phoneKey ||
+        normalizePhoneDigits(targetConv?.contact?.phone_number) ||
+        null;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('pingstack:conversation-read', {
+            detail: { contactId: data?.contactId || contactId, phoneKey },
+          })
+        );
+      }
     } catch (e) {
       console.error('Failed to mark as read:', e);
+    } finally {
+      inFlightReadsRef.current.delete(contactId);
     }
-  }, [tenant?.id]);
+  }, [tenant?.id, isThreadCurrentlyVisible]);
 
-  // ── Fetch messages helper ────────────────────────────────────────
+  // ── Fetch messages helper (AbortController + request sequence + conversation ownership) ──
   const fetchMessages = useCallback(async (contactId: string, isLoadMore = false) => {
+    if (!contactId) return;
     if (isLoadMore && (!hasMoreRef.current || loadingMoreRef.current)) return;
+
+    // For initial conversation loads, abort any previous in-flight fetch/pagination/poll
+    if (!isLoadMore) {
+      activeFetchAbortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+      pollMessagesAbortRef.current?.abort();
+    } else {
+      loadMoreAbortRef.current?.abort();
+    }
+
+    const controller = new AbortController();
     if (isLoadMore) {
+      loadMoreAbortRef.current = controller;
+      loadingMoreRef.current = true;
       setLoadingMore(true);
     } else {
+      activeFetchAbortRef.current = controller;
+      loadingMessagesRef.current = true;
       setLoadingMessages(true);
     }
 
-    const reqSeq = ++fetchSeqRef.current;
+    // For initial fetch, bump sequence; for pagination, capture current conversation sequence
+    const reqSeq = isLoadMore ? fetchSeqRef.current : ++fetchSeqRef.current;
     const container = chatContainerRef.current;
     const previousScrollHeight = container ? container.scrollHeight : 0;
     const previousScrollTop = container ? container.scrollTop : 0;
@@ -172,89 +314,148 @@ export function useInboxData({
       const currentMsgs = messagesRef.current;
       const before = isLoadMore && currentMsgs.length > 0 ? currentMsgs[0].created_at : '';
       const limit = isLoadMore ? 30 : 20;
-      const url = `/api/chat/${contactId}?limit=${limit}${before ? `&before=${before}` : ''}`;
-      const res = await fetch(url, { credentials: 'include' });
+      const url = `/api/chat/${encodeURIComponent(contactId)}?limit=${limit}${before ? `&before=${encodeURIComponent(before)}` : ''}`;
+      const res = await fetch(url, { credentials: 'include', signal: controller.signal });
 
-      // Stale request check: discard if user switched to another contact during in-flight fetch
-      if (reqSeq !== fetchSeqRef.current || contactId !== activeContactIdRef.current) {
+      // Stale request check: discard if user switched conversations during in-flight fetch
+      if (!isResponseCurrent(reqSeq, fetchSeqRef.current, contactId, activeContactIdRef.current)) {
         return;
       }
 
       if (res.ok) {
-        const data = await res.json();
-        if (reqSeq !== fetchSeqRef.current || contactId !== activeContactIdRef.current) return;
+        const data: ConversationMessage[] = await res.json();
+        if (!isResponseCurrent(reqSeq, fetchSeqRef.current, contactId, activeContactIdRef.current)) {
+          return;
+        }
 
-        if (data.length < limit) setHasMore(false);
+        if (data.length < limit) {
+          hasMoreRef.current = false;
+          setHasMore(false);
+        }
         if (isLoadMore) {
-          setMessages(prev => [...data, ...prev]);
+          setMessagesState(prev => mergePaginatedMessages(prev, contactId, data));
           setTimeout(() => {
-            if (container) {
+            if (container && activeContactIdRef.current === contactId) {
               container.scrollTop = previousScrollTop + (container.scrollHeight - previousScrollHeight);
             }
           }, 0);
         } else {
-          setMessages(data);
-          setTimeout(() => scrollToBottom('auto'), 50);
+          setMessagesState({ contactId, items: data });
+          setTimeout(() => {
+            if (activeContactIdRef.current === contactId) {
+              scrollToBottom('auto');
+            }
+          }, 50);
         }
       } else if (res.status === 403 || res.status === 404) {
-        setActiveContactId(null);
-        setMessages([]);
-        setShowChatOnMobile(false);
+        if (contactId === activeContactIdRef.current) {
+          transitionToConversation(null);
+          setShowChatOnMobile(false);
+        }
       }
-    } catch (e) {
+    } catch (e: unknown) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        return;
+      }
       console.error(e);
     } finally {
-      if (reqSeq === fetchSeqRef.current) {
-        if (isLoadMore) setLoadingMore(false);
-        else setLoadingMessages(false);
+      if (isLoadMore) {
+        if (loadMoreAbortRef.current === controller) {
+          loadMoreAbortRef.current = null;
+          loadingMoreRef.current = false;
+          setLoadingMore(false);
+        }
+      } else if (activeFetchAbortRef.current === controller) {
+        activeFetchAbortRef.current = null;
+        if (reqSeq === fetchSeqRef.current) {
+          loadingMessagesRef.current = false;
+          setLoadingMessages(false);
+        }
       }
     }
-  }, [scrollToBottom]);
+  }, [scrollToBottom, transitionToConversation]);
 
-  // ── Fallback polling data fetchers ───────────────────────────────
+  // ── Fallback polling data fetchers (strictly guarded against stale conversation overwrites) ──
   const fetchStatusAndData = useCallback(async () => {
+    const pollStartedAt = Date.now();
     try {
       const convsRes = await fetch('/api/chat/conversations', { credentials: 'include' });
       if (convsRes.ok) {
         const data: any[] = await convsRes.json();
-        
-        // Reconcile with any in-flight optimistic assignments so background polling NEVER overwrites newer user intent
+
+        // Reconcile optimistic assignments AND recently confirmed read state so stale polls
+        // started before markAsRead completed never resurrect cleared unread badges
         const merged = data.map((conv: any) => {
           const pending = pendingAssignmentsRef.current.get(conv.contact.id);
-          if (pending) {
-            return { ...conv, assignment: pending.assignment };
-          }
-          return conv;
+          const reconciledUnread = resolvePolledUnreadCount(
+            conv.contact.id,
+            conv.unreadCount || 0,
+            pollStartedAt,
+            confirmedReadAtRef.current,
+            inFlightReadsRef.current
+          );
+          return {
+            ...conv,
+            unreadCount: reconciledUnread,
+            assignment: pending ? pending.assignment : conv.assignment,
+          };
         });
 
         setConversations(merged);
-        if (!activeContactId && merged.length > 0 && !initialSelectionMade.current) {
-          setActiveContactId(merged[0].contact.id);
+        const currentActive = activeContactIdRef.current;
+        if (!currentActive && merged.length > 0 && !initialSelectionMade.current) {
           initialSelectionMade.current = true;
-        } else if (activeContactId && !merged.some((c: any) => c.contact?.id === activeContactId)) {
+          transitionToConversation(merged[0].contact.id);
+        } else if (currentActive && !merged.some((c: any) => c.contact?.id === currentActive)) {
           // If active conversation is no longer present in authorized conversations list, clear selection
-          setActiveContactId(null);
-          setMessages([]);
+          transitionToConversation(null);
           setShowChatOnMobile(false);
         }
       }
 
-      // Re-fetch active contact's messages to auto-update delivery & error statuses
-      if (activeContactId) {
-        const msgRes = await fetch(`/api/chat/${activeContactId}?limit=20`, { credentials: 'include' });
-        if (msgRes.ok) {
-          const freshMsgs = await msgRes.json();
-          setMessages(freshMsgs);
-        } else if (msgRes.status === 403 || msgRes.status === 404) {
-          setActiveContactId(null);
-          setMessages([]);
-          setShowChatOnMobile(false);
+      // Re-fetch active contact's latest messages ONLY if no initial load or pagination is active,
+      // and guard strictly with AbortController + seq + contactId so it can NEVER flash stale messages
+      const polledContactId = activeContactIdRef.current;
+      const polledSeq = fetchSeqRef.current;
+      if (polledContactId && !loadingMessagesRef.current && !loadingMoreRef.current) {
+        pollMessagesAbortRef.current?.abort();
+        const controller = new AbortController();
+        pollMessagesAbortRef.current = controller;
+
+        try {
+          const msgRes = await fetch(`/api/chat/${encodeURIComponent(polledContactId)}?limit=20`, {
+            credentials: 'include',
+            signal: controller.signal,
+          });
+          if (!isResponseCurrent(polledSeq, fetchSeqRef.current, polledContactId, activeContactIdRef.current)) {
+            return;
+          }
+          if (msgRes.ok) {
+            const freshMsgs: ConversationMessage[] = await msgRes.json();
+            if (!isResponseCurrent(polledSeq, fetchSeqRef.current, polledContactId, activeContactIdRef.current)) {
+              return;
+            }
+            setMessagesState(prev => mergePolledMessages(prev, polledContactId, freshMsgs));
+          } else if (msgRes.status === 403 || msgRes.status === 404) {
+            if (polledContactId === activeContactIdRef.current) {
+              transitionToConversation(null);
+              setShowChatOnMobile(false);
+            }
+          }
+        } catch (pollErr: unknown) {
+          if (!(pollErr instanceof Error && pollErr.name === 'AbortError')) {
+            console.error('Inbox message polling error:', pollErr);
+          }
+        } finally {
+          if (pollMessagesAbortRef.current === controller) {
+            pollMessagesAbortRef.current = null;
+          }
         }
       }
     } catch (e) {
       console.error('Inbox polling error:', e);
     }
-  }, [activeContactId]);
+  }, [transitionToConversation]);
 
   const fetchTemplates = useCallback(async () => {
     try {
@@ -274,39 +475,33 @@ export function useInboxData({
     }
   }, []);
 
-  const fetchTeams = useCallback(async () => {
-    try {
-      const res = await fetch('/api/teams', { credentials: 'include' });
-      if (res.ok) {
-        const data = await res.json();
-        setTeams(data.teams || data || []);
-      }
-    } catch (e) {
-      console.error('Failed to fetch teams:', e);
-    }
-  }, []);
-
-  const fetchMembers = useCallback(async () => {
+  // Consolidated team + member fetch (Pro plan only — avoids redundant /api/teams call & 403s on Starter/Growth)
+  const fetchTeamsAndMembers = useCallback(async () => {
     try {
       const res = await fetch('/api/team-members', { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
-        setMembers(data.members || data || []);
+        setTeams(data.teams || []);
+        setMembers(data.members || []);
       }
     } catch (e) {
-      console.error('Failed to fetch members:', e);
+      console.error('Failed to fetch team members:', e);
     }
   }, []);
 
-  // Background non-blocking fetch of teams & members if not provided on SSR
+  // Background non-blocking fetch of teams & members only when canonical teams entitlement is active
+  const hasTeamsFeature =
+    typeof teamsEnabled === 'boolean'
+      ? teamsEnabled
+      : isFeatureAllowedForPlan(tenant?.plan_type, 'teams');
   useEffect(() => {
-    if (!initialTeams || initialTeams.length === 0) {
-      fetchTeams();
+    if (!hasTeamsFeature) return;
+    const missingTeams = !initialTeams || initialTeams.length === 0;
+    const missingMembers = !initialMembers || initialMembers.length === 0;
+    if (missingTeams || missingMembers) {
+      fetchTeamsAndMembers();
     }
-    if (!initialMembers || initialMembers.length === 0) {
-      fetchMembers();
-    }
-  }, [fetchTeams, fetchMembers, initialTeams, initialMembers]);
+  }, [hasTeamsFeature, fetchTeamsAndMembers, initialTeams, initialMembers]);
 
   // Lazy fetch templates when template drawer is toggled
   useEffect(() => {
@@ -351,6 +546,9 @@ export function useInboxData({
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         fetchStatusAndDataRef.current();
+        if (activeContactIdRef.current) {
+          void markAsRead(activeContactIdRef.current);
+        }
         startPolling();
       } else {
         stopPolling();
@@ -365,58 +563,93 @@ export function useInboxData({
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, []);
+  }, [markAsRead]);
 
   // ── Realtime subscription (Deduplicated token) ────────────────────
   useEffect(() => {
     if (!tenant?.id) return;
     let isMounted = true;
 
-    const handleRealtimeMessage = (payload: any) => {
-      const message = payload.new || payload.record;
+    const handleRealtimeMessage = (payload: any, eventType: 'INSERT' | 'UPDATE') => {
+      const message = payload.new || payload.record || payload;
       if (!message || !message.id) return;
 
-      const cleanActiveId = activeContactIdRef.current ? activeContactIdRef.current.replace(/\D/g, '') : '';
-      const cleanMsgPhone = message.phone_number ? message.phone_number.replace(/\D/g, '') : '';
+      const currentActiveId = activeContactIdRef.current;
+      const activeConv = currentActiveId
+        ? conversationsRef.current.find(c => c.contact?.id === currentActiveId)
+        : null;
+      const activePhone = activeConv?.contact?.phone_number || null;
 
-      const isCurrentConversation =
-        (message.contact_id && message.contact_id === activeContactIdRef.current) ||
-        (cleanActiveId && cleanMsgPhone && cleanActiveId === cleanMsgPhone);
+      const isCurrentConversation = messageMatchesConversation(message, currentActiveId, activePhone);
 
-      if (isCurrentConversation) {
-        setMessages(prev => {
-          const existingIndex = prev.findIndex((m: any) => m.id === message.id);
-          if (existingIndex >= 0) {
-            const next = [...prev];
-            next[existingIndex] = { ...next[existingIndex], ...message };
-            return next;
+      if (isCurrentConversation && currentActiveId) {
+        setMessagesState(prev => {
+          // Never write into a different conversation's message state
+          if (prev.contactId !== currentActiveId) {
+            return prev;
           }
-          setTimeout(scrollToBottom, 50);
-          return [...prev, message].sort(
-            (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-          );
+          const existingIndex = prev.items.findIndex((m) => m.id === message.id);
+          if (existingIndex >= 0) {
+            const nextItems = [...prev.items];
+            nextItems[existingIndex] = { ...nextItems[existingIndex], ...message };
+            return { contactId: currentActiveId, items: nextItems };
+          }
+          setTimeout(() => {
+            if (activeContactIdRef.current === currentActiveId) {
+              scrollToBottom();
+            }
+          }, 50);
+          return {
+            contactId: currentActiveId,
+            items: [...prev.items, message].sort(
+              (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+            ),
+          };
         });
+      }
+
+      const cleanMsgPhone = normalizePhoneDigits(message.phone_number);
+      const isActivelyViewing = isCurrentConversation && isThreadCurrentlyVisible();
+
+      if (eventType === 'INSERT' && message.direction === 'inbound' && message.status === 'received' && isActivelyViewing && currentActiveId) {
+        // User is actively viewing this conversation — mark the newly arrived inbound message read on backend
+        void markAsRead(currentActiveId, { force: true });
+      }
+
+      if (eventType === 'UPDATE' && message.direction === 'inbound' && message.status === 'read') {
+        // Sync read state across tabs/devices: clear/reconcile conversation unread count from server
+        fetchStatusAndDataRef.current();
       }
 
       setConversations(prev => {
         const idx = prev.findIndex(c =>
           (message.contact_id && c.contact.id === message.contact_id) ||
-          (cleanMsgPhone && c.contact.phone_number && c.contact.phone_number.replace(/\D/g, '') === cleanMsgPhone) ||
+          (cleanMsgPhone && c.contact.phone_number && normalizePhoneDigits(c.contact.phone_number) === cleanMsgPhone) ||
           (cleanMsgPhone && c.contact.id === cleanMsgPhone)
         );
         if (idx === -1) {
           fetchStatusAndDataRef.current();
           return prev;
         }
-        const next = [...prev];
-        const conversation = next[idx];
+
+        const existingConv = prev[idx];
         const newCreatedAt = new Date(message.created_at).getTime();
-        if (!conversation.latestMessage || newCreatedAt >= new Date(conversation.latestMessage.created_at).getTime()) {
-          conversation.latestMessage = message;
+        const latestMessage =
+          !existingConv.latestMessage || newCreatedAt >= new Date(existingConv.latestMessage.created_at).getTime()
+            ? message
+            : existingConv.latestMessage;
+
+        let unreadCount = existingConv.unreadCount || 0;
+        if (eventType === 'INSERT' && message.direction === 'inbound' && message.status === 'received') {
+          unreadCount = isActivelyViewing ? 0 : Math.max(unreadCount + 1, 1);
         }
-        if (message.direction === 'inbound' && message.status === 'received') {
-          conversation.unreadCount = Math.max((conversation.unreadCount || 0) + 1, 0);
-        }
+
+        const next = [...prev];
+        next[idx] = {
+          ...existingConv,
+          latestMessage,
+          unreadCount,
+        };
         return next.sort(
           (a, b) => new Date(b.latestMessage.created_at).getTime() - new Date(a.latestMessage.created_at).getTime()
         );
@@ -432,8 +665,8 @@ export function useInboxData({
 
         dbPublic.realtime.setAuth(token);
         const channel = dbPublic.channel(`tenant:${tenant.id}`, { config: { private: true } })
-          .on('broadcast', { event: 'INSERT' }, (p: any) => handleRealtimeMessage(p.payload || p))
-          .on('broadcast', { event: 'UPDATE' }, (p: any) => handleRealtimeMessage(p.payload || p))
+          .on('broadcast', { event: 'INSERT' }, (p: any) => handleRealtimeMessage(p.payload || p, 'INSERT'))
+          .on('broadcast', { event: 'UPDATE' }, (p: any) => handleRealtimeMessage(p.payload || p, 'UPDATE'))
           .subscribe();
         realtimeChannelRef.current = channel;
       } catch (err) {
@@ -446,7 +679,7 @@ export function useInboxData({
       isMounted = false;
       if (realtimeChannelRef.current) dbPublic.removeChannel(realtimeChannelRef.current);
     };
-  }, [tenant?.id, scrollToBottom]);
+  }, [tenant?.id, scrollToBottom, markAsRead, isThreadCurrentlyVisible]);
 
   // ── Load messages when active contact changes (Skips duplicate on SSR fast-path) ──
   useEffect(() => {
@@ -458,7 +691,7 @@ export function useInboxData({
     if (initialMessagesLoadedRef.current) {
       initialMessagesLoadedRef.current = false;
       prevContactIdRef.current = activeContactId;
-      markAsRead(activeContactId);
+      void markAsRead(activeContactId);
       // Ensure initial SSR messages are positioned at the bottom (latest message) on mount
       setTimeout(() => scrollToBottom('auto'), 50);
       return;
@@ -466,12 +699,17 @@ export function useInboxData({
 
     if (prevContactIdRef.current !== activeContactId) {
       prevContactIdRef.current = activeContactId;
-      setMessages([]);
-      setHasMore(true);
       fetchMessages(activeContactId);
-      markAsRead(activeContactId);
+      void markAsRead(activeContactId);
     }
   }, [activeContactId, fetchMessages, markAsRead, scrollToBottom]);
+
+  // Mark active conversation read when mobile chat drawer opens
+  useEffect(() => {
+    if (showChatOnMobile && activeContactId) {
+      void markAsRead(activeContactId);
+    }
+  }, [showChatOnMobile, activeContactId, markAsRead]);
 
   // ── Window-closed check ───────────────────────────────────────────
   useEffect(() => {
@@ -492,20 +730,27 @@ export function useInboxData({
 
   // ── Event Handlers ────────────────────────────────────────────────
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    if (e.currentTarget.scrollTop === 0 && hasMoreRef.current && !loadingMoreRef.current && messagesRef.current.length > 0) {
-      fetchMessages(activeContactId!, true);
+    if (
+      activeContactId &&
+      e.currentTarget.scrollTop === 0 &&
+      hasMoreRef.current &&
+      !loadingMoreRef.current &&
+      !loadingMessagesRef.current &&
+      messagesRef.current.length > 0
+    ) {
+      fetchMessages(activeContactId, true);
     }
   }, [activeContactId, fetchMessages]);
 
   const handleSelectContact = useCallback((contactId: string) => {
     if (contactId !== activeContactIdRef.current) {
-      setActiveContactId(contactId);
-      setMessages([]);
-      setHasMore(true);
-      setLoadingMessages(true);
+      transitionToConversation(contactId);
+    } else if (showChatOnMobileRef.current) {
+      void markAsRead(contactId);
     }
+    showChatOnMobileRef.current = true;
     setShowChatOnMobile(true);
-  }, []);
+  }, [transitionToConversation, markAsRead]);
 
   const handleSendMessage = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
@@ -618,7 +863,10 @@ export function useInboxData({
         body: JSON.stringify({ ids: Array.from(selectedMessageIds) }),
       });
       if (res.ok) {
-        setMessages(prev => prev.filter(m => !selectedMessageIds.has(m.id)));
+        setMessagesState(prev => ({
+          contactId: prev.contactId,
+          items: prev.items.filter(m => !selectedMessageIds.has(m.id)),
+        }));
         setSelectedMessageIds(new Set());
         setToast({ message: count === 1 ? 'Message deleted' : `${count} messages deleted`, type: 'success' });
       } else {
@@ -637,7 +885,10 @@ export function useInboxData({
         headers: { 'x-tenant-id': tenant?.id || '' },
       });
       if (res.ok) {
-        setMessages(prev => prev.filter(m => m.id !== messageId));
+        setMessagesState(prev => ({
+          contactId: prev.contactId,
+          items: prev.items.filter(m => m.id !== messageId),
+        }));
         setToast({ message: 'Message deleted', type: 'success' });
       } else {
         setToast({ message: 'Failed to delete message', type: 'error' });
@@ -649,21 +900,16 @@ export function useInboxData({
 
   const handleDeleteConversation = useCallback(async (contactId: string) => {
     try {
-      const res = await fetch(`/api/chat/${contactId}`, {
+      const res = await fetch(`/api/chat/${encodeURIComponent(contactId)}`, {
         method: 'DELETE',
         headers: { 'x-tenant-id': tenant?.id || '' },
       });
       if (res.ok) {
         setConversations(prev => {
           const updated = prev.filter(c => c.contact.id !== contactId);
-          if (activeContactId === contactId) {
+          if (activeContactIdRef.current === contactId) {
             const nextActiveId = updated.length > 0 ? updated[0].contact.id : null;
-            setActiveContactId(nextActiveId);
-            if (nextActiveId) {
-              fetchMessages(nextActiveId);
-            } else {
-              setMessages([]);
-            }
+            transitionToConversation(nextActiveId);
             setShowChatOnMobile(false);
           }
           return updated;
@@ -676,7 +922,7 @@ export function useInboxData({
     } catch {
       setToast({ message: 'Error deleting conversation', type: 'error' });
     }
-  }, [activeContactId, fetchMessages, tenant?.id]);
+  }, [tenant?.id, transitionToConversation]);
 
   const handleToggleMessageSelect = useCallback((id: string) => {
     setSelectedMessageIds(prev => {
@@ -791,6 +1037,7 @@ export function useInboxData({
     setConversations,
     allContacts,
     messages,
+    messagesContactId,
     templates,
     teams,
     setTeams,

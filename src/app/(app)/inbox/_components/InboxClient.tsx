@@ -14,6 +14,7 @@ interface InboxClientProps {
   initialTemplates: any[];
   initialTeams?: any[];
   initialMembers?: any[];
+  teamsEnabled?: boolean;
   tenant: any;
 }
 
@@ -24,12 +25,14 @@ export default function InboxClient({
   initialTemplates,
   initialTeams = [],
   initialMembers = [],
+  teamsEnabled,
   tenant,
 }: InboxClientProps) {
   const {
     conversations,
     allContacts,
     messages,
+    messagesContactId,
     templates,
     teams,
     members,
@@ -81,6 +84,7 @@ export default function InboxClient({
     initialTemplates,
     initialTeams,
     initialMembers,
+    teamsEnabled,
     tenant,
   });
 
@@ -193,6 +197,7 @@ export default function InboxClient({
         <ChatThread
           activeConversation={activeConversation}
           messages={messages}
+          messagesContactId={messagesContactId}
           loadingMessages={loadingMessages}
           loadingMore={loadingMore}
           hasMore={hasMore}

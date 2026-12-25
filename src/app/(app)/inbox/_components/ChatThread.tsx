@@ -12,6 +12,7 @@ import { formatSeparatorDate, copyToClipboard, getCopyableMessageText } from './
 interface ChatThreadProps {
   activeConversation: any | null;
   messages: any[];
+  messagesContactId?: string | null;
   loadingMessages?: boolean;
   loadingMore: boolean;
   hasMore: boolean;
@@ -75,6 +76,7 @@ function MeasuredItem({
 export default function ChatThread({
   activeConversation,
   messages,
+  messagesContactId = null,
   loadingMessages = false,
   loadingMore,
   sending,
@@ -115,10 +117,19 @@ export default function ChatThread({
   const assignMenuRef = useRef<HTMLDivElement>(null);
   const measuredHeightsRef = useRef<Record<string, number>>({});
   const [renderTrigger, setRenderTrigger] = useState(0);
-  const prevActiveContactIdRef = useRef<string | null>(null);
+  const scrolledContactIdRef = useRef<string | null>(null);
+
+  // Structural conversation-isolation guarantee: never render messages unless their owning
+  // contactId matches the currently active conversation
+  const activeContactId = activeConversation?.contact?.id ?? null;
+  const isMessagesForActiveContact = Boolean(
+    activeContactId && messagesContactId === activeContactId
+  );
+  const safeMessages = isMessagesForActiveContact ? messages : [];
+  const showMessagesLoader = loadingMessages || !isMessagesForActiveContact;
 
   const handleCopySelected = async () => {
-    const selectedMsgs = messages.filter((m: any) => selectedMessageIds.has(m.id));
+    const selectedMsgs = safeMessages.filter((m: any) => selectedMessageIds.has(m.id));
     const texts = selectedMsgs
       .map((m: any) => getCopyableMessageText(m))
       .filter((t: any): t is string => Boolean(t));
@@ -169,29 +180,16 @@ export default function ChatThread({
     setShowAssignMenu(false);
     measuredHeightsRef.current = {};
     setRenderTrigger(0);
-  }, [activeConversation?.contact?.id]);
+    setScrollTop(0);
+    scrolledContactIdRef.current = null;
+  }, [activeContactId]);
 
-  // Ensure viewport lands on latest message on conversation change or initial load
+  // Ensure viewport lands on latest message once the active conversation's messages are ready
   useEffect(() => {
-    const currentContactId = activeConversation?.contact?.id;
-    if (!currentContactId) return;
+    if (!activeContactId || showMessagesLoader || safeMessages.length === 0) return;
 
-    if (prevActiveContactIdRef.current !== currentContactId) {
-      prevActiveContactIdRef.current = currentContactId;
-      if (messages.length > 0 && chatContainerRef?.current) {
-        requestAnimationFrame(() => {
-          if (chatContainerRef.current) {
-            chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
-            setScrollTop(chatContainerRef.current.scrollTop);
-          }
-        });
-      }
-    }
-  }, [activeConversation?.contact?.id, messages.length, chatContainerRef]);
-
-  // Initial SSR mount landing on latest message
-  useEffect(() => {
-    if (chatContainerRef?.current && messages.length > 0) {
+    if (scrolledContactIdRef.current !== activeContactId && chatContainerRef?.current) {
+      scrolledContactIdRef.current = activeContactId;
       requestAnimationFrame(() => {
         if (chatContainerRef.current) {
           chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
@@ -199,7 +197,7 @@ export default function ChatThread({
         }
       });
     }
-  }, [chatContainerRef]);
+  }, [activeContactId, showMessagesLoader, safeMessages.length, chatContainerRef]);
 
   // Track container height changes
   useEffect(() => {
@@ -232,7 +230,7 @@ export default function ChatThread({
   const { listItems, cumulativeHeights, dateHeaders, totalHeight } = useMemo(() => {
     const listItems: { type: 'message' | 'date'; id: string; data: any }[] = [];
     let lastDateString = '';
-    messages.forEach((msg) => {
+    safeMessages.forEach((msg) => {
       const msgDateString = new Date(msg.created_at).toDateString();
       if (msgDateString !== lastDateString) {
         listItems.push({
@@ -267,7 +265,7 @@ export default function ChatThread({
       currentSum += itemHeight;
     }
     return { listItems, cumulativeHeights, dateHeaders, totalHeight: currentSum };
-  }, [messages, renderTrigger]);
+  }, [safeMessages, renderTrigger]);
 
   if (!activeConversation) {
     return (
@@ -590,12 +588,12 @@ export default function ChatThread({
           </div>
         )}
 
-        {loadingMessages ? (
+        {showMessagesLoader ? (
           <div className="h-full flex flex-col items-center justify-center text-zinc-400 dark:text-zinc-500 space-y-2">
             <Loader2 className="w-5 h-5 animate-spin text-zinc-400 dark:text-zinc-500" />
             <span className="text-[11px] font-medium tracking-wide">Loading messages...</span>
           </div>
-        ) : messages.length === 0 ? (
+        ) : safeMessages.length === 0 ? (
           <div className="h-full flex items-center justify-center text-zinc-400 dark:text-zinc-600 text-xs font-bold uppercase tracking-widest">
             Session initialized
           </div>

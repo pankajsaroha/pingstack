@@ -62,7 +62,7 @@ export async function GET(req: Request) {
   });
 
   return NextResponse.json(filtered, {
-    headers: { 'Cache-Control': 'public, max-age=15, stale-while-revalidate=45' }
+    headers: { 'Cache-Control': 'private, no-store' }
   });
 }
 

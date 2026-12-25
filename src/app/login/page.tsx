@@ -1,7 +1,7 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
+import { useState, useEffect, useRef, useTransition } from 'react';
+import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import { Loader2 } from 'lucide-react';
 
@@ -9,25 +9,50 @@ export default function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [authStage, setAuthStage] = useState<'idle' | 'signing_in' | 'opening_workspace'>('idle');
+  const [isNavigating, startTransition] = useTransition();
+  const sawPendingRef = useRef(false);
   const router = useRouter();
+  const pathname = usePathname();
+
+  const isBusy = authStage !== 'idle' || isNavigating;
 
   useEffect(() => {
     async function checkExistingSession() {
       try {
-        const res = await fetch('/api/tenant/me');
+        const res = await fetch('/api/tenant/me', { credentials: 'include' });
         if (res.ok) {
-          router.replace('/dashboard');
+          setAuthStage('opening_workspace');
+          startTransition(() => {
+            router.replace('/dashboard');
+          });
         }
       } catch {}
     }
     checkExistingSession();
   }, [router]);
 
+  // Explicit recovery if post-auth navigation transition finishes without leaving /login
+  useEffect(() => {
+    if (isNavigating) {
+      sawPendingRef.current = true;
+      return;
+    }
+    if (sawPendingRef.current && authStage === 'opening_workspace' && pathname === '/login') {
+      const timer = window.setTimeout(() => {
+        sawPendingRef.current = false;
+        setAuthStage('idle');
+        setError('Signed in, but could not open your workspace. Please try again.');
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+  }, [isNavigating, authStage, pathname]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     setError('');
-    setLoading(true);
+    setAuthStage('signing_in');
 
     try {
       const res = await fetch('/api/auth/login', {
@@ -37,15 +62,20 @@ export default function Login() {
       });
 
       if (res.ok) {
-        router.push('/dashboard');
-      } else {
-        const data = await res.json();
-        setError(data.error || 'Login failed');
-        setLoading(false);
+        setAuthStage('opening_workspace');
+        sawPendingRef.current = false;
+        startTransition(() => {
+          router.push('/dashboard');
+        });
+        return;
       }
+
+      const data = await res.json().catch(() => ({}));
+      setError(data.error || 'Login failed');
+      setAuthStage('idle');
     } catch {
       setError('Connection error. Please try again.');
-      setLoading(false);
+      setAuthStage('idle');
     }
   };
 
@@ -79,26 +109,25 @@ export default function Login() {
               <label className="block text-[11px] font-black text-gray-400 uppercase tracking-widest mb-1.5 ml-1">Password</label>
               <input type="password" required className="block w-full rounded-2xl border border-gray-200 bg-white/50 px-4 py-3 text-sm font-bold focus:bg-white focus:border-black focus:outline-none focus:ring-4 focus:ring-black/5 transition-all" placeholder="••••••••" value={password} onChange={e => setPassword(e.target.value)} />
               <div className="flex justify-end mt-2">
-                <a 
-                  href="/?auth=forgot" 
-                  onClick={(e) => { e.preventDefault(); router.push('/?auth=forgot'); }}
+                <Link
+                  href="/?auth=forgot"
                   className="text-[10px] font-black text-gray-400 hover:text-black uppercase tracking-[0.15em] transition-all cursor-pointer relative z-[100]"
                 >
                   Forgot password?
-                </a>
+                </Link>
               </div>
             </div>
           </div>
           <div className="pt-2">
             <button
               type="submit"
-              disabled={loading}
-              className="w-full flex items-center justify-center py-4 border border-transparent rounded-2xl shadow-xl text-sm font-black text-white bg-gray-900 hover:bg-black hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 transition-all cursor-pointer border-0 outline-none"
+              disabled={isBusy}
+              className="w-full flex items-center justify-center py-4 border border-transparent rounded-2xl shadow-xl text-sm font-black text-white bg-gray-900 hover:bg-black hover:scale-[1.02] active:scale-[0.98] disabled:opacity-60 disabled:hover:scale-100 disabled:cursor-not-allowed transition-all cursor-pointer border-0 outline-none"
             >
-              {loading ? (
+              {isBusy ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin mr-2 text-white" />
-                  <span>Signing in...</span>
+                  <span>{authStage === 'opening_workspace' || isNavigating ? 'Opening workspace...' : 'Signing in...'}</span>
                 </>
               ) : (
                 'Sign in'

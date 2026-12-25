@@ -1,26 +1,30 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { useTenant } from '@/context/tenant-context';
 
 export default function TimezoneSync() {
+  const { tenant } = useTenant();
+  const syncedTenantRef = useRef<string | null>(null);
+
   useEffect(() => {
+    if (!tenant?.id) return;
+    if (syncedTenantRef.current === tenant.id) return;
+
     const syncTimezone = async () => {
       try {
         const userTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        
-        // 1. Fetch current tenant info to see if we need to update
-        const res = await fetch('/api/tenant/me');
-        if (!res.ok) return;
-        
-        const tenant = await res.json();
-        
-        // 2. Only update if different or missing
+        if (!userTimezone) return;
+
+        syncedTenantRef.current = tenant.id;
+
+        // Only PATCH if different or missing — avoids redundant GET /api/tenant/me
         if (tenant.timezone !== userTimezone) {
-          console.log(`[TimezoneSync] Updating tenant timezone to ${userTimezone}`);
           await fetch('/api/tenant/me', {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ timezone: userTimezone })
+            credentials: 'include',
+            body: JSON.stringify({ timezone: userTimezone }),
           });
         }
       } catch (e) {
@@ -29,7 +33,7 @@ export default function TimezoneSync() {
     };
 
     syncTimezone();
-  }, []);
+  }, [tenant?.id, tenant?.timezone]);
 
   return null;
 }

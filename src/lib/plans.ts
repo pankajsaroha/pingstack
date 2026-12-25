@@ -457,3 +457,48 @@ export function getActivePlanType(planTypeRaw: string | null | undefined): PlanT
   if (clean === 'pro') return 'pro';
   return 'starter';
 }
+
+export type FeatureFlag =
+  | 'scheduled_campaigns'
+  | 'csv_export'
+  | 'pause_resume'
+  | 'custom_fields'
+  | 'automation'
+  | 'advanced_automation'
+  | 'advanced_analytics'
+  | 'ai_templates'
+  | 'teams'
+  | 'shared_team_inbox';
+
+/**
+ * Pure canonical plan entitlement mapping shared by server `isFeatureAllowed()`
+ * and client fallback checks so feature gating never drifts across plans.
+ */
+export function isFeatureAllowedForPlan(
+  planTypeRaw: string | null | undefined,
+  feature: FeatureFlag
+): boolean {
+  const planType = getActivePlanType(planTypeRaw);
+
+  if (
+    feature === 'scheduled_campaigns' ||
+    feature === 'csv_export' ||
+    feature === 'pause_resume' ||
+    feature === 'ai_templates' ||
+    feature === 'custom_fields' ||
+    feature === 'automation'
+  ) {
+    return planType === 'growth' || planType === 'pro';
+  }
+
+  if (
+    feature === 'advanced_automation' ||
+    feature === 'teams' ||
+    feature === 'shared_team_inbox' ||
+    feature === 'advanced_analytics'
+  ) {
+    return planType === 'pro';
+  }
+
+  return true;
+}

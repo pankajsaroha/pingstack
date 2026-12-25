@@ -5,6 +5,7 @@ import { verifyPassword } from '@/lib/hash';
 import { ensureSupabaseAuthUser, getSupabaseAuthSession } from '@/lib/supabase-auth';
 import { enforceAuthRateLimit } from '@/lib/rate-limit';
 import { logAuditEvent } from '@/lib/audit';
+import { recordLatency } from '@/lib/server/latency-telemetry';
 import type { Session } from '@supabase/supabase-js';
 
 type LoginUser = {
@@ -15,7 +16,86 @@ type LoginUser = {
   role: string | null;
 };
 
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 502, 503, 504, 520, 521, 522, 523, 524]);
+const TRANSIENT_DB_CODES = new Set([
+  'PGRST000',
+  'PGRST001',
+  'PGRST002',
+  'PGRST003',
+  '57P01',
+  '57P02',
+  '57P03',
+  '08000',
+  '08003',
+  '08006',
+]);
+
+function isTransientDatabaseError(error: unknown, status?: number): boolean {
+  const errObj = error && typeof error === 'object' ? (error as Record<string, unknown>) : null;
+  const effectiveStatus =
+    typeof status === 'number' && status > 0
+      ? status
+      : typeof errObj?.status === 'number'
+        ? errObj.status
+        : undefined;
+
+  if (typeof effectiveStatus === 'number' && TRANSIENT_HTTP_STATUSES.has(effectiveStatus)) {
+    return true;
+  }
+
+  const code = typeof errObj?.code === 'string' ? errObj.code : '';
+  if (code && TRANSIENT_DB_CODES.has(code)) {
+    return true;
+  }
+
+  const rawMessage =
+    typeof error === 'string'
+      ? error
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : error instanceof Error
+          ? error.message
+          : '';
+  const msg = rawMessage.toLowerCase();
+
+  return (
+    /error code 52[0-4]|522:\s*connection timed out|cloudflare/.test(msg) ||
+    /unexpected token '<'|<!doctype html/.test(msg) ||
+    /connection timed out|timeout|etimedout|econnreset|econnrefused|enotfound|fetch failed|network error|service unavailable|bad gateway|gateway time-?out/.test(
+      msg
+    )
+  );
+}
+
+function summarizeDatabaseError(error: unknown): string {
+  const errObj = error && typeof error === 'object' ? (error as Record<string, unknown>) : null;
+  const rawMessage =
+    typeof error === 'string'
+      ? error
+      : typeof errObj?.message === 'string'
+        ? errObj.message
+        : error instanceof Error
+          ? error.message
+          : String(error);
+  return rawMessage.replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
+function temporaryAuthUnavailableResponse() {
+  return NextResponse.json(
+    { error: 'Authentication service is temporarily unavailable. Please try again shortly.' },
+    {
+      status: 503,
+      headers: {
+        'Retry-After': '10',
+      },
+    }
+  );
+}
+
 export async function POST(req: Request) {
+  const reqStart = performance.now();
+  let dbDurationMs = 0;
+  let supabaseAuthDurationMs = 0;
   try {
     // IP-based rate limiting — must come before any DB work
     const authLimit = await enforceAuthRateLimit(req, 'login');
@@ -37,11 +117,27 @@ export async function POST(req: Request) {
     const lookupEmail = normalizedEmail.toLowerCase();
 
     // Use maybeSingle() to return null instead of error when user not found
-    const { data: userData, error: queryError } = await db.from('users').select('*').eq('email', lookupEmail).maybeSingle();
+    const dbStart = performance.now();
+    const { data: userData, error: queryError, status: queryStatus } = await db
+      .from('users')
+      .select('*')
+      .eq('email', lookupEmail)
+      .maybeSingle();
+    dbDurationMs = performance.now() - dbStart;
+    recordLatency('AUTH', 'login', 'db_latency', dbDurationMs, Boolean(queryError));
     const user = userData as LoginUser | null;
 
     if (queryError) {
-      console.error('[auth/login] database query error:', queryError);
+      const transient = isTransientDatabaseError(queryError, queryStatus);
+      console.error('[auth/login] database query error:', {
+        status: queryStatus,
+        code: typeof queryError.code === 'string' ? queryError.code : undefined,
+        transient,
+        message: summarizeDatabaseError(queryError),
+      });
+      if (transient) {
+        return temporaryAuthUnavailableResponse();
+      }
       return NextResponse.json({ error: 'Database error' }, { status: 500 });
     }
 
@@ -92,8 +188,14 @@ export async function POST(req: Request) {
           console.debug(`[auth/login] trying supabase signin attempt ${attempts} for ${lookupEmail}`);
           supabaseSession = await getSupabaseAuthSession(lookupEmail, normalizedPassword);
         } catch (err) {
-          console.debug('[auth/login] supabase signin failed attempt', attempts, err instanceof Error ? err.message : String(err));
-          await new Promise(res => setTimeout(res, 150));
+          console.debug('[auth/login] supabase signin failed attempt', attempts, summarizeDatabaseError(err));
+          if (isTransientDatabaseError(err)) {
+            console.error('[auth/login] supabase auth temporarily unavailable:', summarizeDatabaseError(err));
+            return temporaryAuthUnavailableResponse();
+          }
+          if (attempts < 2) {
+            await new Promise(res => setTimeout(res, 150));
+          }
         }
       }
 
@@ -167,12 +269,15 @@ export async function POST(req: Request) {
     });
 
     // Ensure Supabase user exists (harmless if already present)
+    const sbSyncStart = performance.now();
     try {
       await ensureSupabaseAuthUser(lookupEmail, normalizedPassword);
       if (!supabaseSession) supabaseSession = await getSupabaseAuthSession(lookupEmail, normalizedPassword);
     } catch {
       // ignore errors here; non-fatal
     }
+    supabaseAuthDurationMs = performance.now() - sbSyncStart;
+    recordLatency('AUTH', 'login', 'external_api_latency', supabaseAuthDurationMs, false);
 
     await logAuditEvent({
       tenantId: authenticatedUser.tenant_id,
@@ -182,7 +287,17 @@ export async function POST(req: Request) {
       details: { email: lookupEmail }
     });
 
-    const response = NextResponse.json({ token, supabaseSession });
+    const totalMs = Math.round((performance.now() - reqStart) * 10) / 10;
+    recordLatency('AUTH', 'login', 'request_latency', totalMs, false);
+
+    const response = NextResponse.json(
+      { token, supabaseSession },
+      {
+        headers: {
+          'Server-Timing': `db;dur=${Math.round(dbDurationMs * 10) / 10}, sb_auth;dur=${Math.round(supabaseAuthDurationMs * 10) / 10}, total;dur=${totalMs}`,
+        },
+      }
+    );
     const refreshToken = supabaseSession?.refresh_token;
     const isSecure = process.env.NODE_ENV === 'production';
 
@@ -207,6 +322,10 @@ export async function POST(req: Request) {
 
     return response;
   } catch (error: unknown) {
+    if (isTransientDatabaseError(error)) {
+      console.error('[auth/login] transient connectivity error:', summarizeDatabaseError(error));
+      return temporaryAuthUnavailableResponse();
+    }
     const msg = error instanceof Error ? error.message : String(error);
     return NextResponse.json({ error: msg }, { status: 500 });
   }

@@ -1,18 +1,38 @@
 import { dbAdmin as db } from '@/lib/db';
-import { connection } from '@/lib/queue';
+import { connection, isRedisReady } from '@/lib/queue';
+import { recordLatency } from '@/lib/server/latency-telemetry';
 
-export async function getStatsServer(tenantId: string) {
+export interface DashboardStats {
+  totalContacts: number;
+  totalCampaigns: number;
+  conversations: number;
+  templatesApproved: number;
+  inboundMessages: number;
+  sent: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  estimatedCostThisMonth: number;
+  estimatedCostSinceLastPayment: number;
+  lastMetaPaymentAt: string | null;
+  metaBudgetLimit: number;
+}
+
+export async function getStatsServer(tenantId: string): Promise<DashboardStats | null> {
   if (!tenantId) return null;
   if (!db) return null;
 
+  const startTime = performance.now();
+
   try {
     // Check Redis Cache first (90 seconds TTL)
-    if (connection && connection.status === 'ready') {
+    if (isRedisReady(connection)) {
       try {
         const cacheKey = `stats:${tenantId}`;
         const cached = await connection.get(cacheKey);
         if (cached) {
-          return JSON.parse(cached);
+          recordLatency('INBOX', 'dashboard_stats', 'request_latency', performance.now() - startTime, false, { cacheHit: true });
+          return JSON.parse(cached) as DashboardStats;
         }
       } catch (cacheErr) {
         console.error('[Stats Cache Server] Failed to read from Redis:', cacheErr);
@@ -46,10 +66,11 @@ export async function getStatsServer(tenantId: string) {
           return res;
         }),
 
-      // Templates — need category, status, name, and content for cost matching
+      // Approved templates count only (head-only — avoids fetching full template bodies)
       db.from('templates')
-        .select('status, name, category, content')
-        .eq('tenant_id', tenantId),
+        .select('*', { count: 'exact', head: true })
+        .eq('tenant_id', tenantId)
+        .eq('status', 'APPROVED'),
 
       // Contact count (head-only, no rows loaded)
       db.from('contacts')
@@ -69,10 +90,13 @@ export async function getStatsServer(tenantId: string) {
         .eq('tenant_id', tenantId).eq('direction', 'inbound'),
     ]);
 
-    const tenant = tenantRes.data as any;
-    const templates = templatesRes.data || [];
+    const tenant = tenantRes.data as {
+      last_meta_payment_at?: string | null;
+      meta_budget_limit?: number | null;
+      created_at?: string | null;
+    } | null;
     const totalContacts = contactsRes.count || 0;
-    const approvedTemplates = templates.filter((t: any) => t.status === 'APPROVED').length;
+    const approvedTemplates = templatesRes.count || 0;
 
     // ── Phase 2: Determine date range for cost estimation ─────────────
     const now = new Date();
@@ -84,6 +108,7 @@ export async function getStatsServer(tenantId: string) {
     const queryStartDate = lastPaidDate && lastPaidDate < startOfMonth
       ? lastPaidDate
       : startOfMonth;
+    const needsSeparatePaidQuery = queryStartDate.getTime() < startOfMonth.getTime();
 
     // ── Phase 3: Fetch billing transactions, conversations, & campaign metrics ─
     const [txMonthRes, txPaidRes, conversationsRes, campaignsRes] = await Promise.all([
@@ -92,10 +117,12 @@ export async function getStatsServer(tenantId: string) {
         .eq('tenant_id', tenantId)
         .gte('incurred_at', startOfMonth.toISOString()),
 
-      db.from('billing_transactions')
-        .select('cost')
-        .eq('tenant_id', tenantId)
-        .gte('incurred_at', queryStartDate.toISOString()),
+      needsSeparatePaidQuery
+        ? db.from('billing_transactions')
+            .select('cost')
+            .eq('tenant_id', tenantId)
+            .gte('incurred_at', queryStartDate.toISOString())
+        : Promise.resolve(null),
 
       db.from('conversations_view')
         .select('*', { count: 'exact', head: true })
@@ -107,12 +134,17 @@ export async function getStatsServer(tenantId: string) {
         .eq('tenant_id', tenantId)
     ]);
 
-    const estimatedCostThisMonth = (txMonthRes.data || []).reduce((acc: number, t: any) => acc + Number(t.cost || 0), 0);
-    const estimatedCostSinceLastPayment = (txPaidRes.data || []).reduce((acc: number, t: any) => acc + Number(t.cost || 0), 0);
+    const sumCost = (rows: Array<{ cost?: number | string | null }> | null | undefined) =>
+      (rows || []).reduce((acc, t) => acc + Number(t.cost || 0), 0);
+
+    const estimatedCostThisMonth = sumCost(txMonthRes.data);
+    const estimatedCostSinceLastPayment = needsSeparatePaidQuery
+      ? sumCost(txPaidRes?.data)
+      : estimatedCostThisMonth;
     const conversations = conversationsRes.count || 0;
     const totalCampaigns = campaignsRes?.count || 0;
 
-    const stats = {
+    const stats: DashboardStats = {
       totalContacts,
       totalCampaigns,
       conversations,
@@ -129,7 +161,7 @@ export async function getStatsServer(tenantId: string) {
     };
 
     // Cache computed stats in Redis for 90 seconds
-    if (connection && connection.status === 'ready') {
+    if (isRedisReady(connection)) {
       try {
         const cacheKey = `stats:${tenantId}`;
         await connection.set(cacheKey, JSON.stringify(stats), 'EX', 90);
@@ -138,8 +170,10 @@ export async function getStatsServer(tenantId: string) {
       }
     }
 
+    recordLatency('INBOX', 'dashboard_stats', 'db_latency', performance.now() - startTime, false, { cacheHit: false });
     return stats;
   } catch (err) {
+    recordLatency('INBOX', 'dashboard_stats', 'db_latency', performance.now() - startTime, true);
     console.error('[getStatsServer] unexpected error:', err);
     return null;
   }

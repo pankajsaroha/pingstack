@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Building2, Check, ChevronsUpDown, Loader2, Mail, Shield, Users } from 'lucide-react';
 import { useTenant } from '@/context/tenant-context';
+import { fetchUserInvitationsClient, invalidateUserInvitationsCache } from '@/lib/user-invitations-client';
 import Link from 'next/link';
 
 interface WorkspaceItem {
@@ -29,29 +30,41 @@ export function WorkspaceSwitcher({
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const fetchWorkspaces = async () => {
+  const userKey = tenant?.user_id || tenant?.user_email || null;
+
+  const fetchWorkspaces = async (forceInvitations = false) => {
     try {
-      const [wsRes, invRes] = await Promise.all([
-        fetch('/api/workspaces'),
-        fetch('/api/user/invitations')
+      const [wsRes, invitations] = await Promise.all([
+        fetch('/api/workspaces', { credentials: 'include' }),
+        fetchUserInvitationsClient({ userKey, force: forceInvitations })
       ]);
 
       if (wsRes.ok) {
         const data = await wsRes.json();
         setWorkspaces(data.workspaces || []);
       }
-      if (invRes.ok) {
-        const invData = await invRes.json();
-        setPendingCount(invData.invitations?.length || 0);
-      }
+      setPendingCount(invitations.length);
     } catch (e) {
       console.warn('[WorkspaceSwitcher] Failed to fetch workspaces:', e);
     }
   };
 
   useEffect(() => {
-    fetchWorkspaces();
-  }, [tenant?.id]);
+    fetchWorkspaces(false);
+  }, [tenant?.id, userKey]);
+
+  // Keep pending invitation count synced after accept/decline/revoke mutations
+  useEffect(() => {
+    const handleInvitationsUpdated = () => {
+      fetchUserInvitationsClient({ userKey, force: true })
+        .then((invitations) => setPendingCount(invitations.length))
+        .catch(() => {});
+    };
+    window.addEventListener('pingstack:invitations-updated', handleInvitationsUpdated);
+    return () => {
+      window.removeEventListener('pingstack:invitations-updated', handleInvitationsUpdated);
+    };
+  }, [userKey]);
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -80,6 +93,7 @@ export function WorkspaceSwitcher({
       });
 
       if (res.ok) {
+        invalidateUserInvitationsCache();
         setIsOpen(false);
         window.location.reload();
       } else {

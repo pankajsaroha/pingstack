@@ -4,6 +4,8 @@ export interface WhatsAppAccount {
   status: string;
   phone_number_id: string | null;
   business_id: string | null;
+  display_phone_number?: string | null;
+  waba_id?: string | null;
 }
 
 export interface Tenant {
@@ -23,7 +25,13 @@ export interface Tenant {
   trial_days_left: number;
   trial_expired: boolean;
   whatsapp_account: WhatsAppAccount | null;
-  [key: string]: any; // Allow indexing dynamically for database fields
+  permissions?: WorkspacePermissions;
+  timezone?: string | null;
+  email?: string | null;
+  current_period_end?: string | null;
+  campaigns_sent_today?: number | null;
+  storage_usage_bytes?: number | null;
+  [key: string]: unknown; // Allow indexing dynamically for database fields
 }
 
 export interface Contact {
@@ -42,7 +50,7 @@ export interface Template {
   category?: string;
   language?: string;
   status?: string;
-  components?: any[];
+  components?: unknown[];
   created_at: string;
 }
 
@@ -65,9 +73,9 @@ export interface Message {
   media_type?: string | null;
   caption?: string | null;
   phone_number?: string;
-  variables?: any;
+  variables?: unknown;
   contacts?: { name: string } | null;
-  [key: string]: any;
+  [key: string]: unknown;
 }
 
 export interface Team {

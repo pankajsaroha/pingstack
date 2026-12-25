@@ -1,12 +1,30 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { messageQueue, deadLetterQueue, connection } from '@/lib/queue';
+import { messageQueue, deadLetterQueue, connection, deleteRedisKeysByPattern } from '@/lib/queue';
 
 type RetryRequestBody = {
   messageId?: string;
   messageIds?: string[];
   campaignId?: string;
   retryAllFailed?: boolean;
+};
+
+type RetryMessageRow = {
+  id: string;
+  campaign_id?: string | null;
+  phone_number: string;
+  message_type?: string | null;
+  media_path?: string | null;
+  content?: string | null;
+  template_name?: string | null;
+  variables?: unknown[] | null;
+  campaigns?: {
+    templates?: {
+      name?: string | null;
+      language?: string | null;
+      content?: string | null;
+    } | null;
+  } | null;
 };
 
 /**
@@ -59,7 +77,7 @@ export async function GET(req: Request) {
       totalCount: count || 0,
       dlqCount
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[DLQ GET] Unexpected error:', err);
     return NextResponse.json({ error: 'Failed to inspect dead letter queue' }, { status: 500 });
   }
@@ -108,7 +126,8 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, retriedCount: 0, message: 'No failed messages match criteria.' });
     }
 
-    const targetIds = failedMessages.map((m: any) => m.id);
+    const typedFailedMessages = failedMessages as RetryMessageRow[];
+    const targetIds = typedFailedMessages.map((m) => m.id);
 
     // 1. Reset message status in DB back to 'pending'
     const { error: updateErr } = await db
@@ -123,7 +142,7 @@ export async function POST(req: Request) {
 
     // Update affected campaigns back to 'running'
     const affectedCampaignIds = Array.from(
-      new Set(failedMessages.map((m: any) => m.campaign_id).filter(Boolean))
+      new Set(typedFailedMessages.map((m) => m.campaign_id).filter((id): id is string => Boolean(id)))
     );
     if (affectedCampaignIds.length > 0) {
       await db.from('campaigns').update({ status: 'running' }).in('id', affectedCampaignIds);
@@ -132,20 +151,20 @@ export async function POST(req: Request) {
     // Invalidate Redis campaign cache for this tenant
     if (connection && connection.status === 'ready') {
       try {
-        const keys = await connection.keys(`campaigns:${tenantId}:*`);
-        if (keys.length > 0) await connection.del(...keys);
+        await deleteRedisKeysByPattern(`campaigns:${tenantId}:*`, connection);
       } catch (e) {
         console.error('[DLQ Retry] Redis cache invalidation error:', e);
       }
     }
 
     // 2. Build BullMQ jobs for re-queued messages
-    const jobs = failedMessages.map((msg: any) => {
-      const dbType = msg.message_type;
+    const jobs = typedFailedMessages.map((msg) => {
+      const dbType = msg.message_type || '';
       const mediaPath = msg.media_path;
       const hasMediaPath = !!mediaPath;
       const isMedia = ['image', 'video', 'audio', 'document'].includes(dbType) || hasMediaPath;
-      const templateName = (msg.campaigns?.templates as any)?.name || msg.template_name;
+      const templateObj = msg.campaigns?.templates;
+      const templateName = templateObj?.name || msg.template_name;
       const isDirectText = !templateName && !msg.campaign_id && (!isMedia && (dbType === 'text' || !dbType));
 
       return {
@@ -153,9 +172,9 @@ export async function POST(req: Request) {
         data: {
           messageId: msg.id,
           phone: msg.phone_number,
-          templateId: (msg.campaigns?.templates as any)?.name,
-          templateLanguage: (msg.campaigns?.templates as any)?.language || 'en_US',
-          params: (msg.variables || []).map((v: any) => ({ type: 'text', text: String(v) })),
+          templateId: templateObj?.name,
+          templateLanguage: templateObj?.language || 'en_US',
+          params: (msg.variables || []).map((v) => ({ type: 'text', text: String(v) })),
           isDirectText,
           textContent: msg.content,
           isMedia,
@@ -176,7 +195,7 @@ export async function POST(req: Request) {
       message: `Successfully re-queued ${jobs.length} failed message(s) from Dead Letter Queue.`
     });
 
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[DLQ Retry] Unexpected error:', err);
     return NextResponse.json({ error: 'Failed to retry messages from Dead Letter Queue' }, { status: 500 });
   }

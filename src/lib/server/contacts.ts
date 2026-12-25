@@ -1,7 +1,7 @@
 import { dbAdmin as db } from '@/lib/db';
-import { connection } from '@/lib/queue';
+import { connection, deleteRedisKeysByPattern } from '@/lib/queue';
 import { cache } from 'react';
-import { Contact } from '@/types';
+import type { Contact } from '@/types';
 
 const CACHE_TTL = 60; // 60 seconds
 const DEFAULT_LIMIT = 50; // Default ceiling to prevent unbounded full-table scans
@@ -12,16 +12,27 @@ const DEFAULT_LIMIT = 50; // Default ceiling to prevent unbounded full-table sca
 export async function invalidateContactsCache(tenantId: string): Promise<void> {
   if (!connection || connection.status !== 'ready') return;
   try {
-    const keys = await connection.keys(`contacts:${tenantId}:*`);
-    if (keys.length > 0) {
-      await connection.del(...keys);
-    }
+    await deleteRedisKeysByPattern(`contacts:${tenantId}:*`, connection);
   } catch (e) {
     console.error('[invalidateContactsCache] error:', e);
   }
 }
 
-export async function fetchContactsServer(tenantId: string, limit?: number, page: number = 1): Promise<any> {
+export async function fetchContactsServer(
+  tenantId: string,
+  limit: number,
+  page?: number
+): Promise<{ contacts: Contact[]; totalCount: number }>;
+export async function fetchContactsServer(
+  tenantId: string,
+  limit?: undefined,
+  page?: number
+): Promise<Contact[]>;
+export async function fetchContactsServer(
+  tenantId: string,
+  limit?: number,
+  page: number = 1
+): Promise<{ contacts: Contact[]; totalCount: number } | Contact[]> {
   if (!tenantId || !db) return limit ? { contacts: [], totalCount: 0 } : [];
 
   const actualLimit = limit || DEFAULT_LIMIT;

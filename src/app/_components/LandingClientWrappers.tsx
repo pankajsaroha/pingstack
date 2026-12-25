@@ -8,9 +8,14 @@ import { LandingNav } from '@/components/LandingNav';
 const AuthModal = lazy(() => import('@/components/AuthModal').then(m => ({ default: m.AuthModal })));
 const InteractiveShowcase = lazy(() => import('@/components/InteractiveShowcase').then(m => ({ default: m.InteractiveShowcase })));
 
+function clearAuthQueryParam() {
+  if (typeof window !== 'undefined' && window.location.search.includes('auth=')) {
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+}
+
 export function LandingHeaderNav() {
   const [modalType, setModalType] = useState<'login' | 'register' | 'forgot' | null>(null);
-  const router = useRouter();
 
   return (
     <>
@@ -23,7 +28,7 @@ export function LandingHeaderNav() {
         }>
           <AuthModal 
             isOpen={modalType !== null} 
-            onClose={() => { setModalType(null); router.replace('/'); }} 
+            onClose={() => { setModalType(null); clearAuthQueryParam(); }} 
             initialView={modalType === 'register' ? 'register' : modalType === 'forgot' ? 'forgot' : 'login'} 
           />
         </Suspense>
@@ -121,7 +126,7 @@ export function HeroActionsSection() {
         }>
           <AuthModal 
             isOpen={modalType !== null} 
-            onClose={() => { setModalType(null); router.replace('/'); }} 
+            onClose={() => { setModalType(null); clearAuthQueryParam(); }} 
             initialView={modalType === 'register' ? 'register' : modalType === 'forgot' ? 'forgot' : 'login'} 
           />
         </Suspense>
@@ -173,7 +178,6 @@ export function FAQSectionClient({ faqs }: { faqs: { q: string; a: string }[] })
 
 export function CtaRegisterButton() {
   const [modalType, setModalType] = useState<'login' | 'register' | 'forgot' | null>(null);
-  const router = useRouter();
 
   return (
     <>
@@ -193,7 +197,7 @@ export function CtaRegisterButton() {
         }>
           <AuthModal 
             isOpen={modalType !== null} 
-            onClose={() => { setModalType(null); router.replace('/'); }} 
+            onClose={() => { setModalType(null); clearAuthQueryParam(); }} 
             initialView={modalType === 'register' ? 'register' : modalType === 'forgot' ? 'forgot' : 'login'} 
           />
         </Suspense>
