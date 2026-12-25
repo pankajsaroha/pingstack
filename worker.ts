@@ -14,23 +14,26 @@ console.log(`
 #########################################
 `);
 
-import { Worker, Job } from 'bullmq';
+import { Worker, Job, type ConnectionOptions } from 'bullmq';
 import IORedis from 'ioredis';
 import cron from 'node-cron';
-import { sendMetaTemplateMessage, sendMetaTextMessage, sendMetaWhatsAppMessage } from './src/lib/whatsapp';
+import { sendMetaWhatsAppMessage } from './src/lib/whatsapp';
 import { sendWhatsAppMessage, sendWhatsAppTextMessage } from './src/lib/gupshup';
 import { dbAdmin as _dbAdmin } from './src/lib/db';
 if (!_dbAdmin) throw new Error('Database client (dbAdmin) is not initialized');
 const db = _dbAdmin;
 import { decrypt } from './src/lib/encryption';
-import { messageQueue, campaignQueue, notificationQueue, developerWebhookQueue, deadLetterQueue } from './src/lib/queue';
+import { messageQueue, campaignQueue, notificationQueue, developerWebhookQueue, deadLetterQueue, deleteRedisKeysByPattern, isRedisReady } from './src/lib/queue';
 import { sendInboundMessagePushNotification } from './src/lib/server/push-notifications';
 import { deliverDeveloperWebhookJob } from './src/lib/server/developer-webhooks';
-import { checkLimit, incrementUsage } from './src/lib/limits';
+import { incrementUsage } from './src/lib/limits';
 import { renderTemplateBody } from './src/lib/templates';
 
+type CachedTemplate = { name?: string | null; category?: string | null; content?: string | null };
+type CampaignTemplateJoin = { name?: string | null; language?: string | null; content?: string | null } | null;
+
 // Short-lived in-memory template cache for worker (60s TTL) to prevent query storms
-const workerTemplateCache = new Map<string, { data: any[]; expiresAt: number }>();
+const workerTemplateCache = new Map<string, { data: CachedTemplate[]; expiresAt: number }>();
 
 async function getCachedTenantTemplates(tenantId: string) {
   const now = Date.now();
@@ -100,14 +103,14 @@ async function recordBillingIfNecessary(
 
       let category = 'MARKETING';
       if (templates && templates.length > 0 && content) {
-        const matchByContent = templates.find((t: any) => t.content === content);
+        const matchByContent = templates.find((t) => t.content === content);
         if (matchByContent) {
           category = matchByContent.category || 'MARKETING';
         } else {
           const tokenMatch = content.match(/\[Template:\s*([^\]]+)\]/);
           if (tokenMatch) {
             const tName = tokenMatch[1].trim();
-            const matchByName = templates.find((t: any) => t.name === tName);
+            const matchByName = templates.find((t) => t.name === tName);
             if (matchByName) {
               category = matchByName.category || 'MARKETING';
             }
@@ -123,7 +126,7 @@ async function recordBillingIfNecessary(
                     category = t.category || 'MARKETING';
                     break;
                   }
-                } catch (e) {}
+                } catch {}
               }
             }
           }
@@ -163,8 +166,8 @@ async function recordBillingIfNecessary(
         console.log(`[Billing] Logged free user-initiated conversation: contact=${contactId}`);
       }
     }
-  } catch (err: any) {
-    console.error('[Billing] Error checking/logging transaction:', err.message || err);
+  } catch (err: unknown) {
+    console.error('[Billing] Error checking/logging transaction:', err instanceof Error ? err.message : err);
   }
 }
 
@@ -177,6 +180,8 @@ const connection = new IORedis(redisUrl, {
   family: 0,
   tls: redisUrl.startsWith('rediss://') ? {} : undefined,
 });
+
+const workerConnection = connection as unknown as ConnectionOptions;
 
 connection.on('connect', () => {
   console.log(`✅ [Redis] Connection established successfully to: ${maskedUrl}`);
@@ -200,37 +205,71 @@ if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
   console.error('❌ CRITICAL: SUPABASE_SERVICE_ROLE_KEY is missing. Check .env.local path.');
 }
 
-// Helper to update campaign status once all messages for a campaign have finished execution
+// Throttle in-progress campaign list cache invalidations per tenant (2s < 3.5s UI poll interval)
+// while always flushing immediately when a campaign finishes so live progress & completion stay real-time.
+const CAMPAIGN_CACHE_INVALIDATE_THROTTLE_MS = 2000;
+const lastCampaignCacheInvalidation = new Map<string, number>();
+
+async function invalidateTenantCampaignsCache(tenantId: string | undefined, immediate = false) {
+  if (!tenantId || !isRedisReady(connection)) return;
+  const now = Date.now();
+  const last = lastCampaignCacheInvalidation.get(tenantId) || 0;
+  if (!immediate && now - last < CAMPAIGN_CACHE_INVALIDATE_THROTTLE_MS) {
+    return;
+  }
+  lastCampaignCacheInvalidation.set(tenantId, now);
+  try {
+    await deleteRedisKeysByPattern(`campaigns:${tenantId}:*`, connection);
+  } catch (e) {
+    console.error('[Worker] Redis cache invalidation error:', e);
+  }
+}
+
+// Helper to update campaign status once all messages for a campaign have finished execution.
+// Uses head-only count queries so it avoids O(N^2) row downloads and works accurately for >1,000 recipients.
 async function updateCampaignStatusIfFinished(campaignId: string, tenantId?: string) {
   try {
-    const { data: messages, error } = await db
+    // 1. Check if any messages are still pending (single head-only count query, immune to 1,000-row cap)
+    const { count: pendingCount, error: pendingErr } = await db
       .from('messages')
-      .select('status, tenant_id')
-      .eq('campaign_id', campaignId);
+      .select('*', { count: 'exact', head: true })
+      .eq('campaign_id', campaignId)
+      .eq('status', 'pending');
 
-    if (error || !messages || messages.length === 0) return;
-
-    const resolvedTenantId = tenantId || messages[0]?.tenant_id;
-
-    // Invalidate Redis campaign cache for tenant immediately
-    if (resolvedTenantId && connection && connection.status === 'ready') {
-      try {
-        const keys = await connection.keys(`campaigns:${resolvedTenantId}:*`);
-        if (keys.length > 0) await connection.del(...keys);
-      } catch (e) {
-        console.error('[Worker] Redis cache invalidation error:', e);
-      }
-    }
-
-    const pending = messages.filter((m: any) => m.status === 'pending').length;
-    if (pending > 0) {
-      // Messages are still being processed
+    if (pendingErr) {
+      console.error('[Worker] Pending count error in updateCampaignStatusIfFinished:', pendingErr);
       return;
     }
 
-    const failed = messages.filter((m: any) => m.status === 'failed').length;
-    const total = messages.length;
-    const success = messages.filter((m: any) => ['sent', 'delivered', 'read'].includes(m.status)).length;
+    if ((pendingCount || 0) > 0) {
+      // Messages are still being processed — throttle cache invalidation to keep live progress fresh without thrashing
+      await invalidateTenantCampaignsCache(tenantId, false);
+      return;
+    }
+
+    // 2. All messages finished — compute exact failed vs success counts (immune to 1,000-row PostgREST cap)
+    const [failedRes, successRes] = await Promise.all([
+      db
+        .from('messages')
+        .select('*', { count: 'exact', head: true })
+        .eq('campaign_id', campaignId)
+        .eq('status', 'failed'),
+      db
+        .from('messages')
+        .select('*', { count: 'exact', head: true })
+        .eq('campaign_id', campaignId)
+        .in('status', ['sent', 'delivered', 'read']),
+    ]);
+
+    if (failedRes.error || successRes.error) {
+      console.error('[Worker] Final count error in updateCampaignStatusIfFinished:', failedRes.error || successRes.error);
+      return;
+    }
+
+    const failed = failedRes.count || 0;
+    const success = successRes.count || 0;
+    const total = failed + success;
+    if (total === 0) return;
 
     let finalStatus = 'completed';
     if (failed === total) {
@@ -242,7 +281,9 @@ async function updateCampaignStatusIfFinished(campaignId: string, tenantId?: str
     }
 
     await db.from('campaigns').update({ status: finalStatus }).eq('id', campaignId);
-    console.log(`[Worker] Campaign ${campaignId} finished execution -> status updated to '${finalStatus}'.`);
+    // Always invalidate cache immediately upon campaign completion
+    await invalidateTenantCampaignsCache(tenantId, true);
+    console.log(`[Worker] Campaign ${campaignId} finished execution -> status updated to '${finalStatus}' (success=${success}, failed=${failed}).`);
   } catch (err) {
     console.error('[Worker] Error in updateCampaignStatusIfFinished:', err);
   }
@@ -252,8 +293,7 @@ async function updateCampaignStatusIfFinished(campaignId: string, tenantId?: str
 // 1. Messaging Worker (Processes individual message jobs)
 // ---------------------------------------------------------
 const worker = new Worker('message-queue', async (job: Job) => {
-  const { messageId, phone, components, params } = job.data;
-  let { templateId, templateLanguage } = job.data;
+  const { messageId, phone, components, params, templateId, templateLanguage } = job.data;
 
   // 0. Validate UUID format
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -308,7 +348,7 @@ const worker = new Worker('message-queue', async (job: Job) => {
   if (!isDirectText && !isMedia) {
     // 2. Resolve Template Name/Language
     if (message.campaign_id) {
-       const tpl = (message.campaigns as any)?.templates;
+       const tpl = (message.campaigns as { templates?: CampaignTemplateJoin } | null)?.templates;
        if (tpl) {
          resolvedTemplateId = tpl.name;
          resolvedTemplateLanguage = tpl.language || 'en_US';
@@ -337,7 +377,7 @@ const worker = new Worker('message-queue', async (job: Job) => {
     const msgTypeDesc = isMedia ? `media:${mediaType}` : (isDirectText ? 'text' : `template:${resolvedTemplateId}`);
     console.log(`[Worker] Sending message ${messageId} to ${phone} type=${msgTypeDesc}...`);
 
-    let payload: any;
+    let payload: Record<string, unknown>;
 
     const finalComponents = components || (params && params.length > 0 ? [{ type: 'body', parameters: params }] : []);
 
@@ -416,8 +456,8 @@ const worker = new Worker('message-queue', async (job: Job) => {
           message.content,
           message.created_at
         );
-      } catch (bErr: any) {
-        console.error('[Worker] Billing hook failed:', bErr.message || bErr);
+      } catch (bErr: unknown) {
+        console.error('[Worker] Billing hook failed:', bErr instanceof Error ? bErr.message : bErr);
       }
     }
 
@@ -448,7 +488,7 @@ const worker = new Worker('message-queue', async (job: Job) => {
     throw new Error(errorString);
   }
 }, {
-  connection: connection as any,
+  connection: workerConnection,
   lockDuration: 60000,      // Keep lock for 60s
   stalledInterval: 30000,   // Check for stalls every 30s
   maxStalledCount: 5        // Allow 5 stalls before permanent fail
@@ -494,8 +534,8 @@ worker.on('failed', async (job: Job | undefined, err: Error) => {
         attemptsMade,
         jobId: job.id,
       });
-    } catch (dlqErr: any) {
-      console.error('❌ [DLQ] Failed to push job to dead-letter-queue:', dlqErr.message || dlqErr);
+    } catch (dlqErr: unknown) {
+      console.error('❌ [DLQ] Failed to push job to dead-letter-queue:', dlqErr instanceof Error ? dlqErr.message : dlqErr);
     }
   }
 });
@@ -575,13 +615,13 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
   const resolvedRecipients: Array<{
     contactId?: string;
     phone: string;
-    variables: any[];
+    variables: unknown[];
   }> = [];
 
   const directPhonesSet = new Set<string>();
 
   // Helper to resolve template variables for a contact
-  const resolveContactVariables = (contact: any): string[] => {
+  const resolveContactVariables = (contact: { name?: string | null; first_name?: string | null; phone_number?: string | null }): string[] => {
     if (!templateVariables || typeof templateVariables !== 'object') return [];
     const sortedKeys = Object.keys(templateVariables).sort((a, b) => Number(a) - Number(b));
     return sortedKeys.map((key) => {
@@ -595,7 +635,7 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
   // Precedence Step 1: Process Direct Excel/CSV or explicit recipient rows first
   // This ensures custom per-recipient variables (e.g. from spreadsheet columns) take highest priority.
   if (directData && Array.isArray(directData)) {
-    directData.forEach((row: any) => {
+    directData.forEach((row: { phone?: string; name?: string; variables?: unknown[]; contactId?: string; contact_id?: string }) => {
       const cleanPhone = String(row.phone || '').replace(/\D/g, '');
       if (cleanPhone.length >= 7) {
         let rowVars = Array.isArray(row.variables) && row.variables.length > 0 ? row.variables : [];
@@ -624,7 +664,7 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
 
     if (directContacts && directContacts.length > 0) {
       const phoneToContactMap = new Map<string, string>();
-      directContacts.forEach((c: any) => {
+      directContacts.forEach((c: { id: string; phone_number?: string | null }) => {
         const clean = String(c.phone_number || '').replace(/\D/g, '');
         phoneToContactMap.set(clean, c.id);
       });
@@ -638,16 +678,16 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
   }
 
   // Precedence Step 2: Process Contacts and Groups for any recipients not already added with custom row data
-  let targetContactIds = new Set<string>(contactIds || []);
+  const targetContactIds = new Set<string>(contactIds || []);
   if (groupIds && groupIds.length > 0) {
     const { data: gcData } = await db.from('group_contacts').select('contact_id').in('group_id', groupIds).eq('tenant_id', tenantId);
-    gcData?.forEach((gc: any) => targetContactIds.add(gc.contact_id));
+    gcData?.forEach((gc: { contact_id: string }) => targetContactIds.add(gc.contact_id));
   }
 
   const uniqueContactIds = Array.from(targetContactIds);
   if (uniqueContactIds.length > 0) {
     const { data: contacts } = await db.from('contacts').select('*').in('id', uniqueContactIds).eq('tenant_id', tenantId);
-    (contacts || []).forEach((c: any) => {
+    (contacts || []).forEach((c: { id: string; name?: string | null; first_name?: string | null; phone_number?: string | null }) => {
       const cleanPhone = String(c.phone_number || '').replace(/\D/g, '');
       if (cleanPhone.length >= 7) {
         if (directPhonesSet.has(cleanPhone)) {
@@ -670,10 +710,11 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
     });
   }
 
-  const templateRawContent = (campaign.templates as any)?.content || '[Template Message]';
+  const campaignTemplate = campaign.templates as CampaignTemplateJoin;
+  const templateRawContent = campaignTemplate?.content || '[Template Message]';
 
-  const messagesToInsert: any[] = resolvedRecipients.map((r) => {
-    const resolvedContent = renderTemplateBody(templateRawContent, r.variables);
+  const messagesToInsert: Array<Record<string, unknown> & { variables: unknown[] }> = resolvedRecipients.map((r) => {
+    const resolvedContent = renderTemplateBody(templateRawContent, r.variables.map(String));
     return {
       tenant_id: tenantId,
       campaign_id: campaignId,
@@ -697,15 +738,16 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
 
   // Insert in batches to avoid Supabase query payload limits
   const batchSize = 1000;
-  const insertedMsgs: any[] = [];
+  const insertedMsgs: Array<{ id: string; phone_number: string; variables?: unknown[] | null }> = [];
 
   for (let i = 0; i < messagesToInsert.length; i += batchSize) {
     const batch = messagesToInsert.slice(i, i + batchSize);
     let { data, error: mErr } = await db.from('messages').insert(batch).select('id, phone_number, variables');
     
     if (mErr && mErr.message.includes('message_type')) {
-      const fallback = batch.map(({ message_type, ...rest }: any) => {
-        const copy = { ...rest };
+      const fallback = batch.map((row) => {
+        const copy = { ...row };
+        delete copy.message_type;
         return copy;
       });
       const { data: retryData, error: retryErr } = await db.from('messages').insert(fallback).select('id, phone_number, variables');
@@ -719,12 +761,12 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
       throw mErr;
     }
     if (data) {
-      insertedMsgs.push(...data);
+      insertedMsgs.push(...(data as Array<{ id: string; phone_number: string; variables?: unknown[] | null }>));
     }
   }
 
   // Push individual message sending jobs to BullMQ message-queue in bulk
-  const jobs = insertedMsgs.map((m: any, idx: number) => {
+  const jobs = insertedMsgs.map((m, idx) => {
     const variables = Array.isArray(m.variables) ? m.variables : (messagesToInsert[idx]?.variables || []);
     
     return {
@@ -732,9 +774,9 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
       data: {
         messageId: m.id,
         phone: m.phone_number,
-        templateId: (campaign.templates as any).name,
-        templateLanguage: (campaign.templates as any).language || 'en_US',
-        params: variables.map((v: any) => ({ type: 'text', text: String(v) })),
+        templateId: campaignTemplate?.name,
+        templateLanguage: campaignTemplate?.language || 'en_US',
+        params: variables.map((v) => ({ type: 'text', text: String(v) })),
         isDirectText: false
       }
     };
@@ -748,18 +790,11 @@ const campaignWorker = new Worker('campaign-queue', async (job: Job) => {
 
   // Keep campaign status as 'running' during active dispatch; messageWorker will update to completed/failed
   await db.from('campaigns').update({ status: 'running' }).eq('id', campaignId);
-  if (connection && connection.status === 'ready') {
-    try {
-      const keys = await connection.keys(`campaigns:${tenantId}:*`);
-      if (keys.length > 0) await connection.del(...keys);
-    } catch (e) {
-      console.error('[Campaign Worker] Redis cache invalidation error:', e);
-    }
-  }
+  await invalidateTenantCampaignsCache(tenantId, true);
   console.log(`[Campaign Worker] Campaign ${campaignId} queued ${jobs.length} messages into BullMQ.`);
 
 }, {
-  connection: connection as any,
+  connection: workerConnection,
   lockDuration: 120000,
   stalledInterval: 60000,
   maxStalledCount: 3
@@ -791,7 +826,7 @@ const notificationWorker = new Worker('notification-queue', async (job: Job) => 
     messageText,
   });
 }, {
-  connection: connection as any,
+  connection: workerConnection,
   concurrency: 10,
 });
 
@@ -810,7 +845,7 @@ const developerWebhookWorker = new Worker('developer-webhook-queue', async (job:
   console.log(`[Developer Webhook Worker] Delivering webhook job ${job.id} (event: ${job.data.eventType}, endpoint: ${job.data.endpointId})...`);
   await deliverDeveloperWebhookJob(job.data);
 }, {
-  connection: connection as any,
+  connection: workerConnection,
   concurrency: 5,
 });
 
@@ -827,7 +862,8 @@ developerWebhookWorker.on('failed', (job: Job | undefined, err: Error) => {
 // ---------------------------------------------------------
 
 /**
- * Resolves and saves content for old messages that show [Template Message]
+ * Resolves and saves content for old messages that show [Template Message].
+ * Batches campaign lookups into a single query (avoids N+1 queries on startup).
  */
 const backfillMissingContent = async () => {
   console.log('[Startup] Running content backfill for old messages...');
@@ -837,8 +873,9 @@ const backfillMissingContent = async () => {
       .select('id, tenant_id, campaign_id')
       .is('content', null)
       .eq('direction', 'outbound')
+      .not('campaign_id', 'is', null)
       .order('created_at', { ascending: false })
-      .limit(500);
+      .limit(100);
 
     if (bError) throw bError;
     if (!messages || messages.length === 0) {
@@ -846,19 +883,27 @@ const backfillMissingContent = async () => {
       return;
     }
 
-    console.log(`[Startup] Resolving content for ${messages.length} messages...`);
+    const uniqueCampaignIds = Array.from(new Set(messages.map((m: { campaign_id?: string | null }) => m.campaign_id).filter((id): id is string => Boolean(id))));
+    const { data: campaigns, error: cErr } = await db
+      .from('campaigns')
+      .select('id, templates(content)')
+      .in('id', uniqueCampaignIds);
+
+    if (cErr) throw cErr;
+
+    const templateContentByCampaign = new Map<string, string>();
+    for (const c of campaigns || []) {
+      const content = (c.templates as CampaignTemplateJoin)?.content;
+      if (content) templateContentByCampaign.set(c.id, content);
+    }
+
+    console.log(`[Startup] Resolving content for ${messages.length} messages across ${uniqueCampaignIds.length} campaigns...`);
     let count = 0;
     for (const msg of messages) {
-      if (msg.campaign_id) {
-        const { data: campaign } = await db.from('campaigns').select('templates(content)').eq('id', msg.campaign_id).maybeSingle();
-        if (campaign?.templates) {
-          await db.from('messages').update({ content: (campaign.templates as any).content }).eq('id', msg.id);
-          count++;
-        } else {
-          console.warn(`[Startup] Could not resolve template for campaign ${msg.campaign_id}`);
-        }
-      } else {
-        console.warn(`[Startup] Message ${msg.id} missing campaign_id - cannot resolve content.`);
+      const resolvedContent = msg.campaign_id ? templateContentByCampaign.get(msg.campaign_id) : undefined;
+      if (resolvedContent) {
+        await db.from('messages').update({ content: resolvedContent }).eq('id', msg.id);
+        count++;
       }
     }
     console.log(`✅ [Startup] Backfilled content for ${count}/${messages.length} messages.`);
@@ -872,7 +917,7 @@ const requeuePendingMessages = async () => {
     console.log('[Startup] Checking for stuck "pending" messages...');
     const { data: messages, error } = await db
       .from('messages')
-      .select('*, campaigns(templates(name, content))')
+      .select('*, campaigns(templates(name, language, content))')
       .eq('status', 'pending')
       .limit(100);
 
@@ -882,48 +927,85 @@ const requeuePendingMessages = async () => {
       return;
     }
 
-    console.log(`[Startup] Re-queuing ${messages.length} pending messages...`);
-    const jobs = messages.map((msg: any) => {
-      const dbType = msg.message_type;
+    // Deduplicate against jobs already waiting/active/delayed in BullMQ so restarts never cause duplicate deliveries
+    const existingJobs = await messageQueue.getJobs(['waiting', 'active', 'delayed']);
+    const queuedMessageIds = new Set(
+      existingJobs.map((j) => j?.data?.messageId).filter((id): id is string => typeof id === 'string')
+    );
+    const typedPending = messages as Array<{
+      id: string;
+      campaign_id?: string | null;
+      phone_number: string;
+      message_type?: string | null;
+      media_path?: string | null;
+      content?: string | null;
+      template_name?: string | null;
+      variables?: unknown[] | null;
+      campaigns?: { templates?: CampaignTemplateJoin } | null;
+    }>;
+    const unqueuedMessages = typedPending.filter((msg) => !queuedMessageIds.has(msg.id));
+
+    if (unqueuedMessages.length === 0) {
+      console.log(`✅ [Startup] All ${messages.length} pending messages are already queued in BullMQ.`);
+      return;
+    }
+
+    console.log(`[Startup] Re-queuing ${unqueuedMessages.length} unqueued pending messages (${messages.length - unqueuedMessages.length} already queued)...`);
+    const jobs = unqueuedMessages.map((msg) => {
+      const dbType = msg.message_type || '';
       const mediaPath = msg.media_path;
       const hasMediaPath = !!mediaPath;
       const isMedia = ['image', 'video', 'audio', 'document'].includes(dbType) || hasMediaPath;
-      const templateName = (msg.campaigns?.templates as any)?.name || msg.template_name; // Check for future template_name column
+      const tpl = msg.campaigns?.templates;
+      const templateName = tpl?.name || msg.template_name;
       const isDirectText = !templateName && !msg.campaign_id && (!isMedia && (dbType === 'text' || !dbType));
-      
+      const vars = Array.isArray(msg.variables) ? msg.variables : [];
+
       return {
         name: 'send-whatsapp',
         data: {
           messageId: msg.id,
           phone: msg.phone_number,
-          templateId: (msg.campaigns?.templates as any)?.name,
-          templateLanguage: (msg.campaigns?.templates as any)?.language || 'en_US', 
-          params: [],
+          templateId: tpl?.name,
+          templateLanguage: tpl?.language || 'en_US',
+          params: vars.map((v) => ({ type: 'text', text: String(v) })),
           isDirectText,
           textContent: msg.content,
           isMedia,
           mediaType: isMedia ? (['image', 'video', 'audio', 'document'].includes(dbType) ? dbType : 'document') : null,
           mediaPath,
-          caption: msg.content || '', 
+          caption: msg.content || '',
           fileName: msg.content || (mediaPath ? mediaPath.split('/').pop() : 'file')
         }
       };
     });
 
     await messageQueue.addBulk(jobs);
-    console.log(`✅ [Startup] Successfully re-queued ${messages.length} messages.`);
+    console.log(`✅ [Startup] Successfully re-queued ${unqueuedMessages.length} messages.`);
   } catch (err) {
     console.error('❌ [Startup] Pending repair failed:', err);
   }
 };
 
+const STARTUP_RETRY_WINDOW_MS = 15 * 60 * 1000; // Only auto-retry jobs that failed within the last 15 minutes
+const STARTUP_RETRY_MAX_JOBS = 50;
+
 const retryFailedJobs = async () => {
   try {
-    const failedJobs = await messageQueue.getFailed();
-    if (failedJobs.length > 0) {
-      console.log(`[Startup] Found ${failedJobs.length} failed jobs. Retrying...`);
-      await Promise.all(failedJobs.map(job => job.retry()));
-      console.log(`✅ [Startup] Triggered retry for ${failedJobs.length} jobs.`);
+    // Bound startup recovery so historical permanently-failed jobs retained by removeOnFail:false
+    // do not trigger a massive retry storm on every worker restart (manual Retry Everything still handles them).
+    const failedJobs = await messageQueue.getFailed(0, STARTUP_RETRY_MAX_JOBS - 1);
+    const cutoff = Date.now() - STARTUP_RETRY_WINDOW_MS;
+    const recentRecoverable = failedJobs.filter((job) => {
+      const finishedAt = job.finishedOn || job.timestamp || 0;
+      const maxAttempts = job.opts?.attempts || 3;
+      return finishedAt >= cutoff && job.attemptsMade < maxAttempts;
+    });
+
+    if (recentRecoverable.length > 0) {
+      console.log(`[Startup] Found ${recentRecoverable.length} recent recoverable failed jobs (out of ${failedJobs.length} inspected). Retrying...`);
+      await Promise.all(recentRecoverable.map((job) => job.retry()));
+      console.log(`✅ [Startup] Triggered retry for ${recentRecoverable.length} recent jobs.`);
     }
   } catch (err) {
     console.error('❌ [Startup] Failed to retry jobs:', err);
@@ -969,8 +1051,8 @@ const backfillInboundMedia = async () => {
           }).eq('id', msg.id);
           console.log(`✅ [Startup] Backfilled inbound media for message ${msg.id}`);
         }
-      } catch (mErr: any) {
-        console.warn(`[Startup] Could not backfill media for msg ${msg.id}:`, mErr.message);
+      } catch (mErr: unknown) {
+        console.warn(`[Startup] Could not backfill media for msg ${msg.id}:`, mErr instanceof Error ? mErr.message : mErr);
       }
     }
   } catch (err) {
@@ -989,7 +1071,7 @@ const backfillInboundMedia = async () => {
 console.log('🚀 PingStack Engine (Worker + Scheduler) is live.');
 console.log(`[Config] Redis: ${redisUrl.split('@')[1] || redisUrl}`);
 
-import { PLANS, PlanType, getActivePlanType } from './src/lib/plans';
+import { PLANS, getActivePlanType } from './src/lib/plans';
 
 // ---------------------------------------------------------
 // ---------------------------------------------------------
@@ -1029,8 +1111,9 @@ cron.schedule('0 3 * * *', async () => {
 
         let freedBytes = 0;
         if (oldMediaMessages && oldMediaMessages.length > 0) {
-          const pathsToDelete = oldMediaMessages.map((m: any) => m.media_path).filter(Boolean);
-          freedBytes = oldMediaMessages.reduce((acc: number, m: any) => acc + (Number(m.media_size_bytes) || 0), 0);
+          const typedOldMedia = oldMediaMessages as Array<{ media_path?: string | null; media_size_bytes?: number | string | null }>;
+          const pathsToDelete = typedOldMedia.map((m) => m.media_path).filter((p): p is string => Boolean(p));
+          freedBytes = typedOldMedia.reduce((acc, m) => acc + (Number(m.media_size_bytes) || 0), 0);
 
           if (pathsToDelete.length > 0) {
             const { error: storageError } = await db.storage.from('chat-media').remove(pathsToDelete);
@@ -1072,7 +1155,7 @@ cron.schedule('0 3 * * *', async () => {
             break;
           }
 
-          const chunkIds = expiredChunk.map((m: any) => m.id);
+          const chunkIds = (expiredChunk as Array<{ id: string }>).map((m) => m.id);
           const { error: delErr } = await db.from('messages')
             .delete()
             .in('id', chunkIds)
@@ -1093,8 +1176,8 @@ cron.schedule('0 3 * * *', async () => {
         if (totalDeletedMessages > 0 || freedBytes > 0) {
           console.log(`[Data Retention] Tenant ${tenant.id} (${planType.toUpperCase()} - ${retentionDays}d): Deleted ${totalDeletedMessages} expired messages, freed ${Math.round(freedBytes / 1024 / 1024)}MB media in ${tenantDurationMs}ms (Cutoff: ${cutoffIso})`);
         }
-      } catch (tenantErr: any) {
-        console.error(`[Data Retention] Error processing retention for tenant ${tenant.id}:`, tenantErr.message || tenantErr);
+      } catch (tenantErr: unknown) {
+        console.error(`[Data Retention] Error processing retention for tenant ${tenant.id}:`, tenantErr instanceof Error ? tenantErr.message : tenantErr);
       }
     }
 

@@ -1,11 +1,11 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import Link from 'next/link';
 import { Sidebar } from '@/components/Sidebar';
 import { Menu, X, AlertTriangle, LogOut, Loader2, Sparkles } from 'lucide-react';
 import { usePathname } from 'next/navigation';
 import { setSupabaseSession } from '@/lib/db';
+import { clearUserInvitationsCache } from '@/lib/user-invitations-client';
 import { TenantProvider, TenantContextValue } from '@/context/tenant-context';
 import { PingstackAssistant } from '@/components/assistant/PingstackAssistant';
 import { FeedbackModal } from '@/components/feedback/FeedbackModal';
@@ -13,6 +13,7 @@ import { SiteTour } from '@/components/tour/SiteTour';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { PushNotificationManager } from '@/components/notifications/PushNotificationManager';
 import { WorkspaceSwitcher } from '@/components/workspace/WorkspaceSwitcher';
+import TimezoneSync from '@/components/TimezoneSync';
 
 interface ClientLayoutProps {
   tenant: TenantContextValue['tenant'] | null;
@@ -24,7 +25,6 @@ export default function ClientLayout({ tenant, children }: ClientLayoutProps) {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
   const [targetPath, setTargetPath] = useState<string | null>(null);
-  const [mounted, setMounted] = useState(false);
   const [isFeedbackOpen, setIsFeedbackOpen] = useState(false);
   const [isTourOpen, setIsTourOpen] = useState(false);
   const pathname = usePathname();
@@ -32,7 +32,6 @@ export default function ClientLayout({ tenant, children }: ClientLayoutProps) {
   useEffect(() => {
     const saved = localStorage.getItem('sidebar-collapsed');
     if (saved !== null) setIsCollapsed(saved === 'true');
-    setMounted(true);
 
     // Check if first-time user tour should be shown
     const tourDone = localStorage.getItem('pingstack_workspace_tour_completed');
@@ -103,6 +102,7 @@ export default function ClientLayout({ tenant, children }: ClientLayoutProps) {
   };
 
   const handleLogout = async () => {
+    clearUserInvitationsCache();
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
     await setSupabaseSession(null);
     window.location.replace('/login');
@@ -333,6 +333,7 @@ export default function ClientLayout({ tenant, children }: ClientLayoutProps) {
 
         {/* Web Push Notification Manager & Presence Heartbeat */}
         <PushNotificationManager />
+        <TimezoneSync />
       </div>
     </TenantProvider>
   );

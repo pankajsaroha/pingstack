@@ -1,16 +1,26 @@
 'use client';
 
+interface FacebookSDK {
+  init: (params: { appId?: string; cookie: boolean; xfbml: boolean; version: string }) => void;
+  login: (
+    callback: (response: { authResponse?: { code?: string } }) => void,
+    options: { config_id?: string; response_type: string; override_default_response_type: boolean }
+  ) => void;
+}
+
 declare global {
   interface Window {
-    FB: any;
-    fbAsyncInit: any;
+    FB?: FacebookSDK;
+    fbAsyncInit?: () => void;
   }
 }
 
-import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
-import { CheckCircle2, Loader2, MessageCircle } from 'lucide-react';
+import { useState, useEffect, useCallback, lazy, Suspense, use, useRef } from 'react';
+import { CheckCircle2, Loader2, MessageCircle, AlertCircle, RefreshCw } from 'lucide-react';
 import Toast from '@/components/Toast';
 import { useTenant } from '@/context/tenant-context';
+import type { DashboardStats } from '@/lib/server/stats';
+import type { Tenant } from '@/types';
 
 import StatsGrid from './StatsGrid';
 import MetaCostCard from './MetaCostCard';
@@ -26,15 +36,77 @@ const DeveloperPortal = lazy(() => import('./DeveloperPortal'));
 const AutomationsManager = lazy(() => import('./AutomationsManager'));
 const AdvancedAnalyticsView = lazy(() => import('./AdvancedAnalyticsView'));
 
-interface DashboardClientProps {
-  initialTenant: any;
-  initialStats: any;
+interface WabaDiscoveryItem {
+  id: string;
+  name?: string;
+  phones?: Array<{ id: string; display_phone_number?: string; verified_name?: string }>;
 }
 
-export default function DashboardClient({ initialTenant, initialStats }: DashboardClientProps) {
+interface DashboardClientProps {
+  initialTenant: Tenant;
+  initialStats?: DashboardStats | null;
+  statsPromise?: Promise<DashboardStats | null>;
+}
+
+function StatsStreamBridge({
+  promise,
+  onResolved,
+}: {
+  promise: Promise<DashboardStats | null>;
+  onResolved: (data: DashboardStats | null) => void;
+}) {
+  const resolved = use(promise);
+  useEffect(() => {
+    onResolved(resolved);
+  }, [resolved, onResolved]);
+  return null;
+}
+
+function MetaCostSkeleton() {
+  return (
+    <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-2xs flex flex-col justify-between animate-pulse">
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="h-4 w-32 bg-zinc-200 dark:bg-zinc-800 rounded" />
+          <div className="h-4 w-12 bg-zinc-200 dark:bg-zinc-800 rounded" />
+        </div>
+        <div className="h-8 w-full bg-zinc-100 dark:bg-zinc-800/80 rounded-lg" />
+        <div className="h-8 w-28 bg-zinc-200 dark:bg-zinc-800 rounded" />
+        <div className="h-3 w-48 bg-zinc-100 dark:bg-zinc-800/80 rounded" />
+      </div>
+      <div className="mt-4 pt-3 border-t border-zinc-100 dark:border-zinc-800/80">
+        <div className="h-8 w-full bg-zinc-100 dark:bg-zinc-800/80 rounded-lg" />
+      </div>
+    </div>
+  );
+}
+
+function StatsGridSkeleton() {
+  return (
+    <div className="mb-6 animate-pulse">
+      <div className="h-3.5 w-44 bg-zinc-200 dark:bg-zinc-800 rounded mb-3" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+        {[1, 2, 3].map((i) => (
+          <div key={i} className="p-4 sm:p-5 bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl space-y-2.5 shadow-2xs">
+            <div className="flex items-center justify-between">
+              <div className="h-3.5 w-32 bg-zinc-200 dark:bg-zinc-800 rounded" />
+              <div className="h-3.5 w-3.5 bg-zinc-200 dark:bg-zinc-800 rounded" />
+            </div>
+            <div className="h-7 w-16 bg-zinc-200 dark:bg-zinc-800 rounded" />
+            <div className="h-3 w-36 bg-zinc-100 dark:bg-zinc-800/80 rounded" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function DashboardClient({ initialStats = null, statsPromise }: DashboardClientProps) {
   // Tenant from shared TenantContext; initialized with server-fetched value and kept in sync
   const { tenant, setTenant, refreshTenant } = useTenant();
-  const [stats, setStats] = useState<any>(initialStats);
+  const [stats, setStats] = useState<DashboardStats | null>(initialStats);
+  const [statsLoading, setStatsLoading] = useState<boolean>(!initialStats);
+  const [statsError, setStatsError] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<'overview' | 'automations' | 'analytics' | 'developer'>('overview');
   const [showBillingModal, setShowBillingModal] = useState(false);
@@ -44,7 +116,8 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
   const [connecting, setConnecting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [fbLoaded, setFbLoaded] = useState(false);
-  const [discovery, setDiscovery] = useState<any[] | null>(null);
+  const [discovery, setDiscovery] = useState<WabaDiscoveryItem[] | null>(null);
+  const initialMountHandledRef = useRef(false);
   const [tempToken, setTempToken] = useState('');
   const [portfolioId, setPortfolioId] = useState('');
   const [selectedWaba, setSelectedWaba] = useState('');
@@ -54,12 +127,31 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
   const fireToast = (message: string, type: 'success' | 'error' | 'info') =>
     setToast({ message, type });
 
+  const handleStreamedStats = useCallback((resolved: DashboardStats | null) => {
+    if (resolved) {
+      setStats(resolved);
+      setStatsError(null);
+    } else {
+      setStatsError('Could not load dashboard metrics.');
+    }
+    setStatsLoading(false);
+  }, []);
+
   const fetchStats = useCallback(async (tenantId: string) => {
     try {
       const res = await fetch('/api/stats', { headers: { 'x-tenant-id': tenantId } });
-      if (res.ok) setStats(await res.json());
+      if (res.ok) {
+        const data = await res.json();
+        setStats(data);
+        setStatsError(null);
+      } else {
+        setStatsError('Dashboard metrics are temporarily unavailable.');
+      }
     } catch (e) {
       console.error('Stats fetch failed:', e);
+      setStatsError('Could not refresh dashboard metrics.');
+    } finally {
+      setStatsLoading(false);
     }
   }, []);
 
@@ -71,7 +163,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-tenant-id': currentTenantId || tenant?.id
+          'x-tenant-id': currentTenantId || tenant?.id || ''
         },
         body: JSON.stringify({ code })
       });
@@ -88,8 +180,8 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       } else {
         setError(data.message || 'Discovery failed');
       }
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Discovery failed');
     } finally {
       setConnecting(false);
     }
@@ -98,21 +190,30 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
   const refreshTenantAndStats = useCallback(async () => {
     if (!tenant?.id) return;
     try {
-      const [_, statsRes] = await Promise.all([
+      const [, statsRes] = await Promise.all([
         refreshTenant(),
         fetch('/api/stats', { headers: { 'x-tenant-id': tenant.id } })
       ]);
       if (statsRes.ok) {
         const statsData = await statsRes.json();
         setStats(statsData);
+        setStatsError(null);
+      } else {
+        setStatsError('Dashboard metrics are temporarily unavailable.');
       }
     } catch (e) {
       console.error('Failed to refresh tenant and stats:', e);
+      setStatsError('Could not refresh dashboard metrics.');
+    } finally {
+      setStatsLoading(false);
     }
   }, [tenant?.id, refreshTenant]);
 
-  // URL param handling + FB SDK init
+  // URL param handling + linked discovery
   useEffect(() => {
+    if (initialMountHandledRef.current) return;
+    initialMountHandledRef.current = true;
+
     if (tenant?.whatsapp_account?.status === 'LINKED') {
       handleDiscovery(undefined, tenant.id);
     }
@@ -132,6 +233,15 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       setToast({ message: 'Plan upgraded successfully', type: 'success' });
       window.history.replaceState({}, '', window.location.pathname);
     }
+  }, [handleDiscovery, tenant?.id, tenant?.whatsapp_account?.status]);
+
+  // Lazy-load Facebook JS SDK only when onboarding or switching WhatsApp accounts
+  const needsFbSdk =
+    !(tenant?.whatsapp_account?.status === 'ACTIVE' || tenant?.whatsapp_account?.status === 'CONNECTED') ||
+    isSwitching;
+
+  useEffect(() => {
+    if (!needsFbSdk) return;
 
     const initFB = () => {
       if (window.FB) {
@@ -148,22 +258,26 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
     window.fbAsyncInit = initFB;
 
     if (!window.FB) {
-      const script = document.createElement('script');
-      script.id = 'facebook-jssdk';
-      script.src = 'https://connect.facebook.net/en_US/sdk.js';
-      script.async = true;
-      script.defer = true;
-      document.head.appendChild(script);
+      if (!document.getElementById('facebook-jssdk')) {
+        const script = document.createElement('script');
+        script.id = 'facebook-jssdk';
+        script.src = 'https://connect.facebook.net/en_US/sdk.js';
+        script.async = true;
+        script.defer = true;
+        document.head.appendChild(script);
+      }
     } else {
       initFB();
     }
-  }, []);
+  }, [needsFbSdk]);
 
-  // Stats polling with visibility guard
+  // Stats polling with visibility guard (skips redundant immediate fetch when SSR/streamed stats exist)
   useEffect(() => {
     if (!tenant?.id) return;
 
-    fetchStats(tenant.id);
+    if (!initialStats && !statsPromise) {
+      fetchStats(tenant.id);
+    }
 
     let intervalId: NodeJS.Timeout | null = null;
 
@@ -203,7 +317,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [tenant?.id, fetchStats]);
+  }, [tenant?.id, fetchStats, initialStats, statsPromise]);
 
   const handleEmbeddedConnect = useCallback(() => {
     if (!window.FB) {
@@ -212,7 +326,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
     }
     setConnecting(true);
     setError(null);
-    window.FB.login((response: any) => {
+    window.FB.login((response) => {
       if (response.authResponse) {
         handleDiscovery(response.authResponse.code);
       } else {
@@ -232,7 +346,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
     try {
       const res = await fetch('/api/whatsapp/meta/manual-connect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenant?.id },
+        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenant?.id || '' },
         body: JSON.stringify({ accessToken: token, wabaId, phoneNumberId: phoneId })
       });
       const data = await res.json();
@@ -241,8 +355,8 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       } else {
         setError(data.error || data.message || 'Failed to connect manually.');
       }
-    } catch (err: any) {
-      setError(err.message);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to connect manually.');
     } finally {
       setConnecting(false);
     }
@@ -255,7 +369,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
     try {
       const res = await fetch('/api/whatsapp/meta/finish', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenant?.id },
+        headers: { 'Content-Type': 'application/json', 'x-tenant-id': tenant?.id || '' },
         body: JSON.stringify({
           accessToken: tempToken,
           wabaId: selectedWaba,
@@ -270,7 +384,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
             ...tenant,
             whatsapp_account: {
               ...(tenant.whatsapp_account || {}),
-              id: data.account?.id || tenant.whatsapp_account?.id,
+              id: data.account?.id || tenant.whatsapp_account?.id || '',
               provider: 'META',
               business_id: selectedWaba,
               phone_number_id: selectedPhone,
@@ -292,8 +406,8 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       } else {
         setError(data.message || data.error || 'Failed to complete WhatsApp setup. Please check your selections and try again.');
       }
-    } catch (err: any) {
-      setError(err.message || 'Connection error while completing setup. Please try again.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Connection error while completing setup. Please try again.');
     } finally {
       setConnecting(false);
     }
@@ -305,7 +419,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
     try {
       const res = await fetch('/api/whatsapp/meta/reset', {
         method: 'POST',
-        headers: { 'x-tenant-id': tenant?.id }
+        headers: { 'x-tenant-id': tenant?.id || '' }
       });
       if (res.ok) {
         setDiscovery(null);
@@ -314,7 +428,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
         await refreshTenantAndStats();
         setToast({ message: 'Connection reset successfully', type: 'success' });
       }
-    } catch (err: any) {
+    } catch {
       setError('Failed to reset connection');
     } finally {
       setConnecting(false);
@@ -359,8 +473,8 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       } else {
         setError(data.message || 'Could not refresh account. Try again later.');
       }
-    } catch (err: any) {
-      setError('Refresh failed: ' + err.message);
+    } catch (err: unknown) {
+      setError('Refresh failed: ' + (err instanceof Error ? err.message : String(err)));
     } finally {
       setRefreshing(false);
     }
@@ -377,7 +491,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       } else {
         setToast({ message: data.error || 'Failed to cancel subscription', type: 'error' });
       }
-    } catch (e) {
+    } catch {
       setToast({ message: 'Cancellation failed', type: 'error' });
     }
   };
@@ -411,6 +525,13 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
 
   return (
     <div className="space-y-6 animate-in fade-in duration-200 text-left">
+      {/* Non-blocking streamed server statistics bridge */}
+      {statsPromise && (
+        <Suspense fallback={null}>
+          <StatsStreamBridge promise={statsPromise} onResolved={handleStreamedStats} />
+        </Suspense>
+      )}
+
       {/* Refined Header Section */}
       <div 
         data-tour="tour-overview" 
@@ -447,12 +568,14 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
         </div>
       </div>
 
-      {/* Onboarding Checklist */}
-      <OnboardingChecklist 
-        tenant={tenant}
-        stats={stats}
-        isConnected={isConnected}
-      />
+      {/* Onboarding Checklist — waits for actual stats so incomplete counts are never faked */}
+      {stats && (
+        <OnboardingChecklist 
+          tenant={tenant}
+          stats={stats}
+          isConnected={isConnected}
+        />
+      )}
 
       {/* Tab selector */}
       <div className="flex border-b border-zinc-200 dark:border-zinc-800 gap-6 overflow-x-auto custom-scrollbar">
@@ -575,11 +698,35 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
                 onResetConnection={handleResetConnection}
                 onRefreshAccount={handleRefreshAccount}
               />
-              <MetaCostCard
-                stats={stats}
-                isWorkspaceAdmin={isWorkspaceAdmin}
-                onConfigureClick={() => setShowBillingModal(true)}
-              />
+              {statsLoading && !stats ? (
+                <MetaCostSkeleton />
+              ) : stats ? (
+                <MetaCostCard
+                  stats={stats}
+                  isWorkspaceAdmin={isWorkspaceAdmin}
+                  onConfigureClick={() => setShowBillingModal(true)}
+                />
+              ) : (
+                <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-2xs flex flex-col items-center justify-center text-center gap-2.5">
+                  <AlertCircle className="w-5 h-5 text-amber-500" />
+                  <p className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                    {statsError || 'Meta cost summary unavailable.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!tenant?.id) return;
+                      setStatsLoading(true);
+                      setStatsError(null);
+                      fetchStats(tenant.id);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded-lg text-xs font-semibold text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -589,15 +736,40 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
           {/* Plan limits + API guidebook */}
           <PlanLimitsCard
             tenant={tenant}
-            stats={stats}
+            stats={stats || { totalContacts: 0 }}
+            statsLoading={statsLoading && !stats}
             onCancelSubscription={handleCancelSubscription}
           />
 
-          {/* Stat cards */}
-          <StatsGrid stats={stats} />
+          {/* Stat cards — independent loading & error state so failures never blank dashboard */}
+          {statsLoading && !stats ? (
+            <StatsGridSkeleton />
+          ) : stats ? (
+            <StatsGrid stats={stats} />
+          ) : (
+            <div className="mb-6 p-4 bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                <span>{statsError || 'Unable to load activity statistics right now.'}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!tenant?.id) return;
+                  setStatsLoading(true);
+                  setStatsError(null);
+                  fetchStats(tenant.id);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded-lg text-xs font-semibold text-zinc-800 dark:text-zinc-200 cursor-pointer shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
 
           {/* Performance breakdown — only when there's data */}
-          {isConnected && stats.sent > 0 && (
+          {isConnected && stats && stats.sent > 0 && (
             <PerformanceChart stats={stats} />
           )}
 
@@ -659,7 +831,7 @@ export default function DashboardClient({ initialTenant, initialStats }: Dashboa
       )}
 
       {/* ── Modals ────────────────────────────────────────────────────── */}
-      {showBillingModal && (
+      {showBillingModal && stats && (
         <BillingModal
           tenant={tenant}
           stats={stats}

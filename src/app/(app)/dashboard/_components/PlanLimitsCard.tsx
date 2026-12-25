@@ -17,10 +17,11 @@ interface PlanLimitsCardProps {
   stats: {
     totalContacts: number;
   };
+  statsLoading?: boolean;
   onCancelSubscription: () => void;
 }
 
-export default function PlanLimitsCard({ tenant, stats, onCancelSubscription }: PlanLimitsCardProps) {
+export default function PlanLimitsCard({ tenant, stats, statsLoading = false, onCancelSubscription }: PlanLimitsCardProps) {
   const planType: PlanType = getActivePlanType(tenant?.plan_type);
   const activePlan = PLANS[planType];
   const maxCampaigns = activePlan?.maxCampaignsPerDay;
@@ -72,14 +73,18 @@ export default function PlanLimitsCard({ tenant, stats, onCancelSubscription }: 
           <div>
             <div className="flex justify-between items-center text-xs mb-1.5">
               <span className="text-zinc-600 dark:text-zinc-400 font-medium">Managed Contacts</span>
-              <span className="font-mono text-zinc-500 text-[11px]">
-                {contactsUsed} / {maxContacts === Infinity ? '∞' : maxContacts}
-              </span>
+              {statsLoading ? (
+                <span className="inline-block h-3.5 w-16 bg-zinc-200 dark:bg-zinc-800 rounded animate-pulse" />
+              ) : (
+                <span className="font-mono text-zinc-500 text-[11px]">
+                  {contactsUsed} / {maxContacts === Infinity ? '∞' : maxContacts}
+                </span>
+              )}
             </div>
             <div className="h-1.5 w-full bg-zinc-100 dark:bg-zinc-800 rounded-full overflow-hidden">
               <div
                 className="h-full bg-emerald-500 rounded-full transition-all duration-500"
-                style={{ width: `${contactPct}%` }}
+                style={{ width: `${statsLoading ? 0 : contactPct}%` }}
               />
             </div>
           </div>

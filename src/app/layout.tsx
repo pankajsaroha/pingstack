@@ -9,7 +9,10 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 5,
   userScalable: true,
-  themeColor: '#09090b',
+  themeColor: [
+    { media: '(prefers-color-scheme: light)', color: '#fafafa' },
+    { media: '(prefers-color-scheme: dark)', color: '#09090b' },
+  ],
   viewportFit: 'cover',
 };
 
@@ -36,20 +39,17 @@ export const metadata: Metadata = {
   },
 };
 
-import TimezoneSync from '@/components/TimezoneSync';
-
 export default function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning className="bg-zinc-50 dark:bg-zinc-950">
       <head>
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5, viewport-fit=cover" />
         <meta name="mobile-web-app-capable" content="yes" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
-        <meta name="theme-color" content="#09090b" />
         <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
         <link rel="apple-touch-icon-precomposed" sizes="180x180" href="/apple-touch-icon.png" />
         <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -60,15 +60,16 @@ export default function RootLayout({
               const theme = localStorage.getItem('theme');
               if (theme === 'dark' || (!theme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
                 document.documentElement.classList.add('dark');
+                document.documentElement.style.backgroundColor = '#09090b';
               } else {
                 document.documentElement.classList.remove('dark');
+                document.documentElement.style.backgroundColor = '#fafafa';
               }
             } catch (_) {}
           })()
         `}} />
       </head>
       <body className={`${font.variable} font-sans antialiased text-fg bg-bg min-h-screen`}>
-        <TimezoneSync />
         {children}
       </body>
     </html>

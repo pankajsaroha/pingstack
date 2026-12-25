@@ -1,5 +1,5 @@
 import { dbAdmin as db } from '@/lib/db';
-import { connection } from '@/lib/queue';
+import { connection, deleteRedisKeysByPattern } from '@/lib/queue';
 import { cache } from 'react';
 import { Template } from '@/types';
 
@@ -11,10 +11,7 @@ const CACHE_TTL = 60; // 60 seconds
 export async function invalidateTemplatesCache(tenantId: string): Promise<void> {
   if (!connection || connection.status !== 'ready') return;
   try {
-    const keys = await connection.keys(`templates:${tenantId}:*`);
-    if (keys && keys.length > 0) {
-      await connection.del(...keys);
-    }
+    await deleteRedisKeysByPattern(`templates:${tenantId}:*`, connection);
     await connection.del(`templates:${tenantId}`);
   } catch (e) {
     console.error('[invalidateTemplatesCache] error:', e);

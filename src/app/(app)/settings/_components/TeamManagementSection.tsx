@@ -33,6 +33,7 @@ import {
   Info
 } from 'lucide-react';
 import { Team, WorkspaceMember, WorkspaceInvitation, WorkspacePermissions } from '@/types';
+import { invalidateUserInvitationsCache } from '@/lib/user-invitations-client';
 
 interface TeamManagementSectionProps {
   tenant: any;
@@ -500,6 +501,7 @@ export default function TeamManagementSection({ tenant }: TeamManagementSectionP
       if (!res.ok) {
         setError(data.error || 'Failed to revoke invitation');
       } else {
+        invalidateUserInvitationsCache();
         setSuccessMsg(data.message || `Invitation for ${invitationToRevoke.email} revoked.`);
         setInvitationToRevoke(null);
         setTimeout(() => setSuccessMsg(null), 4000);

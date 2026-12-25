@@ -1,46 +1,47 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Mail, Check, X, Building2, Shield, Users, Clock, Loader2, AlertCircle } from 'lucide-react';
-import { Team } from '@/types';
-
-interface UserPendingInvitation {
-  id: string;
-  token: string;
-  tenant_id: string;
-  workspace_name: string;
-  email: string;
-  role: 'admin' | 'member';
-  teams: Team[];
-  expires_at: string;
-  created_at: string;
-  inviter_name?: string;
-}
+import { useTenant } from '@/context/tenant-context';
+import {
+  type UserPendingInvitation,
+  fetchUserInvitationsClient,
+  invalidateUserInvitationsCache,
+} from '@/lib/user-invitations-client';
 
 export function PendingInvitationsCard() {
+  const { tenant } = useTenant();
+  const userKey = tenant?.user_id || tenant?.user_email || null;
   const [invitations, setInvitations] = useState<UserPendingInvitation[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionInProgress, setActionInProgress] = useState<{ id: string; action: 'accept' | 'decline' } | null>(null);
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  const fetchInvitations = async () => {
+  const fetchInvitations = useCallback(async (force = false) => {
     try {
       setLoading(true);
-      const res = await fetch('/api/user/invitations');
-      if (res.ok) {
-        const data = await res.json();
-        setInvitations(data.invitations || []);
-      }
+      const list = await fetchUserInvitationsClient({ userKey, force });
+      setInvitations(list);
     } catch (err) {
       console.warn('[PendingInvitationsCard] Failed to fetch invitations:', err);
     } finally {
       setLoading(false);
     }
-  };
+  }, [userKey]);
 
   useEffect(() => {
-    fetchInvitations();
-  }, []);
+    fetchInvitations(false);
+  }, [fetchInvitations]);
+
+  useEffect(() => {
+    const handleInvitationsUpdated = () => {
+      void fetchInvitations(true);
+    };
+    window.addEventListener('pingstack:invitations-updated', handleInvitationsUpdated);
+    return () => {
+      window.removeEventListener('pingstack:invitations-updated', handleInvitationsUpdated);
+    };
+  }, [fetchInvitations]);
 
   const handleAccept = async (inv: UserPendingInvitation) => {
     setActionInProgress({ id: inv.id, action: 'accept' });
@@ -52,6 +53,7 @@ export function PendingInvitationsCard() {
       });
 
       if (res.ok) {
+        invalidateUserInvitationsCache();
         setMessage({ text: `Successfully joined ${inv.workspace_name}! Switching workspace...`, type: 'success' });
         setTimeout(() => {
           window.location.reload();
@@ -61,8 +63,8 @@ export function PendingInvitationsCard() {
         setMessage({ text: data.error || 'Failed to accept invitation.', type: 'error' });
         setActionInProgress(null);
       }
-    } catch (err: any) {
-      setMessage({ text: err?.message || 'Error accepting invitation.', type: 'error' });
+    } catch (err: unknown) {
+      setMessage({ text: err instanceof Error ? err.message : 'Error accepting invitation.', type: 'error' });
       setActionInProgress(null);
     }
   };
@@ -81,14 +83,15 @@ export function PendingInvitationsCard() {
       });
 
       if (res.ok) {
+        invalidateUserInvitationsCache();
         setInvitations((prev) => prev.filter((i) => i.id !== inv.id));
         setMessage({ text: `Declined invitation to ${inv.workspace_name}.`, type: 'success' });
       } else {
         const data = await res.json();
         setMessage({ text: data.error || 'Failed to decline invitation.', type: 'error' });
       }
-    } catch (err: any) {
-      setMessage({ text: err?.message || 'Error declining invitation.', type: 'error' });
+    } catch (err: unknown) {
+      setMessage({ text: err instanceof Error ? err.message : 'Error declining invitation.', type: 'error' });
     } finally {
       setActionInProgress(null);
     }

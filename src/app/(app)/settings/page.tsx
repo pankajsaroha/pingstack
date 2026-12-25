@@ -33,6 +33,7 @@ import { getPlatformInfo, PlatformInfo } from '@/lib/push-client';
 import { PLANS, getActivePlanType, PLAN_CONFIGS } from '@/lib/plans';
 import TeamManagementSection from './_components/TeamManagementSection';
 import { PendingInvitationsCard } from '@/components/workspace/PendingInvitationsCard';
+import { clearUserInvitationsCache } from '@/lib/user-invitations-client';
 
 export default function WorkspaceSettingsPage() {
   const { tenant, refreshTenant } = useTenant();
@@ -200,6 +201,7 @@ export default function WorkspaceSettingsPage() {
   };
 
   const handleLogout = async () => {
+    clearUserInvitationsCache();
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
     window.location.replace('/login');
   };

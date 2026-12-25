@@ -1,4 +1,4 @@
-import { connection } from './queue';
+import { connection, scanRedisKeys } from './queue';
 import { db } from './db';
 import { PlanType, getActivePlanType } from './plans';
 import { NextResponse } from 'next/server';
@@ -86,7 +86,7 @@ export async function invalidateTenantCache(tenantId: string, userId?: string): 
     if (userId) {
       pipeline.del(`tenant:me:${tenantId}:${userId}`);
     } else {
-      const userKeys = await connection.keys(`tenant:me:${tenantId}:*`);
+      const userKeys = await scanRedisKeys(`tenant:me:${tenantId}:*`, connection);
       if (userKeys.length > 0) {
         pipeline.del(...userKeys);
       }

@@ -15,6 +15,7 @@ import {
   LogOut,
   Mail
 } from 'lucide-react';
+import { clearUserInvitationsCache, invalidateUserInvitationsCache } from '@/lib/user-invitations-client';
 
 export default function AcceptInvitationPage() {
   const params = useParams();
@@ -79,6 +80,7 @@ export default function AcceptInvitationPage() {
       if (!res.ok) {
         setError(data.error || 'Failed to accept invitation.');
       } else {
+        invalidateUserInvitationsCache();
         setAccepted(true);
         setTimeout(() => {
           router.push(data.redirect || '/dashboard');
@@ -92,6 +94,7 @@ export default function AcceptInvitationPage() {
   };
 
   const handleSignOutAndReload = async () => {
+    clearUserInvitationsCache();
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
       window.location.reload();

@@ -1,5 +1,5 @@
 import { db } from './db';
-import { PLANS, PlanType } from './plans';
+import { PLANS, PlanType, isFeatureAllowedForPlan, type FeatureFlag } from './plans';
 
 export async function checkAndApplyPendingPlan(tenantId: string, tenant: any) {
   if (!db || !tenant) return tenant;
@@ -353,29 +353,16 @@ export async function consumeAiTemplateQuota(tenantId: string): Promise<{ succes
 }
 
 export async function isFeatureAllowed(
-  tenantId: string, 
-  feature: 'scheduled_campaigns' | 'csv_export' | 'pause_resume' | 'custom_fields' | 'automation' | 'advanced_automation' | 'advanced_analytics' | 'ai_templates' | 'teams' | 'shared_team_inbox'
+  tenantId: string,
+  feature: FeatureFlag,
+  preloadedTenant?: { plan_type?: string | null; subscription_status?: string | null } | null
 ): Promise<boolean> {
+  if (preloadedTenant && typeof preloadedTenant === 'object') {
+    return isFeatureAllowedForPlan(preloadedTenant.plan_type, feature);
+  }
   if (!db) return true;
   const { data: tenant } = await db.from('tenants').select('plan_type, subscription_status').eq('id', tenantId).single();
-  const planType = (tenant as any)?.plan_type || 'starter';
-
-  if (feature === 'scheduled_campaigns' || feature === 'csv_export' || feature === 'pause_resume' || feature === 'ai_templates') {
-    return planType === 'growth' || planType === 'pro';
-  }
-  if (feature === 'custom_fields') {
-    return planType === 'growth' || planType === 'pro';
-  }
-  if (feature === 'automation') {
-    return planType === 'growth' || planType === 'pro';
-  }
-  if (feature === 'advanced_automation' || feature === 'teams' || feature === 'shared_team_inbox') {
-    return planType === 'pro';
-  }
-  if (feature === 'advanced_analytics') {
-    return planType === 'pro';
-  }
-  return true;
+  return isFeatureAllowedForPlan((tenant as { plan_type?: string | null } | null)?.plan_type, feature);
 }
 
 export async function incrementUsage(tenantId: string, type: 'campaigns', count: number = 1) {

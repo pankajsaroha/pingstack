@@ -49,7 +49,7 @@ export async function GET(req: Request) {
     });
 
     return NextResponse.json(groupMap, {
-      headers: { 'Cache-Control': 'public, max-age=15, stale-while-revalidate=45' }
+      headers: { 'Cache-Control': 'private, no-store' }
     });
   } catch (err: any) {
     console.error('Fetch Batch Group Contacts Error:', err);

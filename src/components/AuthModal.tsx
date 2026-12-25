@@ -1,7 +1,7 @@
 'use client';
 
-import { useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
+import { useState, useEffect, useRef, useTransition } from 'react';
+import { useRouter, usePathname } from 'next/navigation';
 import Link from 'next/link';
 import { 
   Loader2, X, ArrowLeft, Mail, Lock, 
@@ -14,8 +14,12 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
   const [view, setView] = useState<'login' | 'register' | 'forgot'>(initialView);
   const [regStep, setRegStep] = useState(0); // 0: Details, 1: OTP, 2: Success
   const [loading, setLoading] = useState(false);
+  const [authStage, setAuthStage] = useState<'idle' | 'signing_in' | 'opening_workspace'>('idle');
   const [error, setError] = useState('');
+  const [isNavigating, startTransition] = useTransition();
+  const sawPendingRef = useRef(false);
   const router = useRouter();
+  const pathname = usePathname();
 
   // Form States
   const [email, setEmail] = useState('');
@@ -39,22 +43,59 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
       setForgotStep(0);
       setError('');
       setLoading(false);
+      setAuthStage('idle');
+      sawPendingRef.current = false;
     }
   }, [isOpen, initialView]);
 
+  // Explicitly detect if a post-auth navigation transition finished without reaching /dashboard
+  useEffect(() => {
+    if (isNavigating) {
+      sawPendingRef.current = true;
+      return;
+    }
+    if (sawPendingRef.current && authStage === 'opening_workspace' && pathname !== '/dashboard') {
+      const timer = window.setTimeout(() => {
+        sawPendingRef.current = false;
+        setLoading(false);
+        setAuthStage('idle');
+        if (regStep === 2) {
+          setRegStep(1);
+        }
+        setError('Signed in, but could not open your workspace. Please try again.');
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+  }, [isNavigating, authStage, pathname, regStep]);
+
   if (!isOpen) return null;
 
+  const isBusy = loading || authStage !== 'idle' || isNavigating;
+
   const handleClose = () => {
+    if (authStage === 'opening_workspace' || isNavigating) return;
     setError('');
     setRegStep(0);
     setForgotStep(0);
+    setAuthStage('idle');
+    sawPendingRef.current = false;
     onClose();
+  };
+
+  const navigateToDashboard = () => {
+    setAuthStage('opening_workspace');
+    sawPendingRef.current = false;
+    startTransition(() => {
+      router.push('/dashboard');
+    });
   };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     setError('');
     setLoading(true);
+    setAuthStage('signing_in');
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
@@ -62,16 +103,19 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
         body: JSON.stringify({ email, password })
       });
       if (res.ok) {
-        handleClose();
-        router.push('/dashboard');
-      } else {
-        const data = await res.json();
-        setError(data.error);
+        // Keep modal open & loader active until /dashboard navigation completes
+        // Never call handleClose() here — closing triggers competing navigation on landing page
+        navigateToDashboard();
+        return;
       }
-    } catch (err) {
-      setError('Connection failure. Check your network.');
-    } finally {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error || 'Login failed. Please check your credentials.');
       setLoading(false);
+      setAuthStage('idle');
+    } catch {
+      setError('Connection failure. Check your network.');
+      setLoading(false);
+      setAuthStage('idle');
     }
   };
 
@@ -90,7 +134,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
         const data = await res.json();
         setError(data.error);
       }
-    } catch (err) {
+    } catch {
       setError('Registration failed.');
     } finally {
       setLoading(false);
@@ -99,6 +143,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
 
   const handleRegisterVerify = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     setError('');
     setLoading(true);
     try {
@@ -107,19 +152,17 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ step: 'VERIFY', email, code: otp, password })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setRegStep(2);
-        setTimeout(() => {
-          handleClose();
-          router.push('/dashboard');
-        }, 1500);
-      } else {
-        setError(data.error || 'Verification failed.');
+        // Keep modal visible with "Opening workspace..." until dashboard navigation completes
+        navigateToDashboard();
+        return;
       }
-    } catch (err) {
+      setError(data.error || 'Verification failed.');
+      setLoading(false);
+    } catch {
       setError('Verification process crashed.');
-    } finally {
       setLoading(false);
     }
   };
@@ -135,7 +178,11 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
         {/* Glow Element */}
         <div className="absolute top-[-20%] left-[-20%] w-[60%] h-[60%] rounded-full bg-indigo-500/10 blur-[100px] pointer-events-none" />
         
-        <button onClick={handleClose} className="absolute right-6 top-6 sm:right-8 sm:top-8 p-2 text-muted hover:text-fg hover:bg-glass-card rounded-full transition-all z-[110] cursor-pointer">
+        <button
+          onClick={handleClose}
+          disabled={authStage === 'opening_workspace' || isNavigating}
+          className="absolute right-6 top-6 sm:right-8 sm:top-8 p-2 text-muted hover:text-fg hover:bg-glass-card rounded-full transition-all z-[110] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
           <X className="w-5 h-5" />
         </button>
 
@@ -151,7 +198,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
                 <CheckCircle2 className="w-10 h-10 text-emerald-400" />
               </div>
               <h2 className="text-3xl font-black text-fg mb-3">Welcome Aboard</h2>
-              <p className="text-muted font-bold mb-8">Redirecting you to your dashboard...</p>
+              <p className="text-muted font-bold mb-8">Opening workspace...</p>
               <Loader2 className="w-6 h-6 text-indigo-500 animate-spin mx-auto" />
             </div>
           ) : view === 'login' ? (
@@ -184,10 +231,15 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
                 </div>
 
                 <button 
-                  type="submit" disabled={loading}
-                  className="w-full py-4 bg-fg text-bg rounded-2xl font-black text-sm uppercase tracking-[0.2em] shadow-xl hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center justify-center space-x-3 group cursor-pointer"
+                  type="submit" disabled={isBusy}
+                  className="w-full py-4 bg-fg text-bg rounded-2xl font-black text-sm uppercase tracking-[0.2em] shadow-xl hover:scale-[1.02] active:scale-[0.98] disabled:opacity-70 disabled:hover:scale-100 disabled:cursor-not-allowed transition-all flex items-center justify-center space-x-3 group cursor-pointer"
                 >
-                  {loading ? <Loader2 className="w-5 h-5 animate-spin text-bg" /> : (
+                  {isBusy ? (
+                    <>
+                      <Loader2 className="w-5 h-5 animate-spin text-bg" />
+                      <span>{authStage === 'opening_workspace' || isNavigating ? 'Opening workspace...' : 'Signing in...'}</span>
+                    </>
+                  ) : (
                     <>
                       <span>Secure Login</span>
                       <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
@@ -214,7 +266,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
               ) : forgotStep === 0 ? (
                 <div>
                   <h2 className="text-3xl font-black text-fg mb-2">Access Recovery</h2>
-                  <p className="text-muted font-medium mb-8">Enter your email and we'll send a recovery code.</p>
+                  <p className="text-muted font-medium mb-8">Enter your email and we&apos;ll send a recovery code.</p>
                   <form className="space-y-4" onSubmit={async (e) => {
                     e.preventDefault();
                     setError('');
@@ -227,7 +279,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
                       const data = await res.json();
                       if (res.ok) setForgotStep(1);
                       else setError(data.error);
-                    } catch (err) { setError('Connection error.'); }
+                    } catch { setError('Connection error.'); }
                     finally { setLoading(false); }
                   }}>
                     {error && <div className="text-red-400 text-[13px] font-bold bg-red-500/10 p-4 rounded-2xl border border-red-500/20">{error}</div>}
@@ -253,7 +305,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
                       const res = await fetch('/api/auth/forgot-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step: 'VERIFY', email: forgotEmail, code: forgotOtp }) });
                       const data = await res.json();
                       if (res.ok) setForgotStep(2); else setError(data.error);
-                    } catch (err) { setError('Verification failed.'); }
+                    } catch { setError('Verification failed.'); }
                     finally { setLoading(false); }
                   }}>
                     {error && <div className="text-red-400 text-[13px] font-bold bg-red-500/10 p-4 rounded-2xl border border-red-500/20">{error}</div>}
@@ -277,7 +329,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
                       const res = await fetch('/api/auth/forgot-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step: 'RESET', email: forgotEmail, code: forgotOtp, password: forgotNewPassword }) });
                       const data = await res.json();
                       if (res.ok) setForgotStep(3); else setError(data.error);
-                    } catch (err) { setError('Reset failed.'); }
+                    } catch { setError('Reset failed.'); }
                     finally { setLoading(false); }
                   }}>
                     {error && <div className="text-red-400 text-[13px] font-bold bg-red-500/10 p-4 rounded-2xl border border-red-500/20">{error}</div>}
@@ -366,7 +418,7 @@ export function AuthModal({ isOpen, onClose, initialView = 'login' }: { isOpen: 
                     <ArrowLeft className="w-3.5 h-3.5 mr-2 group-hover:-translate-x-1 transition-transform" /> Back
                   </button>
                   <h2 className="text-3xl font-black text-fg mb-2">Verify Identity</h2>
-                  <p className="text-muted font-medium mb-6">We've sent a code to <span className="text-fg font-bold">{email}</span></p>
+                  <p className="text-muted font-medium mb-6">We&apos;ve sent a code to <span className="text-fg font-bold">{email}</span></p>
 
                   <form className="space-y-6" onSubmit={handleRegisterVerify}>
                     {error && <div className="text-red-400 text-[13px] font-bold bg-red-500/10 p-4 rounded-2xl border border-red-500/20">{error}</div>}

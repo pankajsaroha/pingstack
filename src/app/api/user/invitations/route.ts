@@ -17,7 +17,7 @@ export async function GET(req: Request) {
       .maybeSingle();
 
     if (userErr || !user || !user.email) {
-      return NextResponse.json({ invitations: [] });
+      return NextResponse.json({ invitations: [] }, { headers: { 'Cache-Control': 'private, no-store' } });
     }
 
     const cleanEmail = user.email.toLowerCase().trim();
@@ -32,7 +32,7 @@ export async function GET(req: Request) {
       .order('created_at', { ascending: false });
 
     if (invErr || !invitations || invitations.length === 0) {
-      return NextResponse.json({ invitations: [] });
+      return NextResponse.json({ invitations: [] }, { headers: { 'Cache-Control': 'private, no-store' } });
     }
 
     // 3. Fetch tenant names and team details for all invitations
@@ -67,7 +67,10 @@ export async function GET(req: Request) {
       };
     });
 
-    return NextResponse.json({ invitations: formattedInvitations });
+    return NextResponse.json(
+      { invitations: formattedInvitations },
+      { headers: { 'Cache-Control': 'private, no-store' } }
+    );
   } catch (err: any) {
     console.error('[GET /api/user/invitations] error:', err);
     return NextResponse.json({ error: 'Failed to fetch invitations' }, { status: 500 });

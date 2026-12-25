@@ -1,12 +1,14 @@
 import { headers } from 'next/headers';
 import { cache } from 'react';
 import { dbAdmin as db } from '@/lib/db';
-import { connection } from '@/lib/queue';
+import { connection, isRedisReady } from '@/lib/queue';
 import { ensureFreshLimits } from '@/lib/limits';
+import { recordLatency } from '@/lib/server/latency-telemetry';
 import { Tenant } from '@/types';
 
 // cache() deduplicates repeated invocations of getTenantServer during a single page request lifecycle (e.g. layout + page renders)
 export const getTenantServer = cache(async (): Promise<Tenant | null> => {
+  const startTime = performance.now();
   const reqHeaders = await headers();
   const tenantId = reqHeaders.get('x-tenant-id');
   const userId = reqHeaders.get('x-user-id');
@@ -18,11 +20,16 @@ export const getTenantServer = cache(async (): Promise<Tenant | null> => {
   const cacheKey = `tenant:me:${tenantId}:${userId || 'anon'}`;
 
   // 1. Read cached tenant profile from Redis across soft page navigations
-  if (connection && connection.status === 'ready') {
+  if (isRedisReady(connection)) {
     try {
       const cached = await connection.get(cacheKey);
       if (cached) {
-        return JSON.parse(cached);
+        const parsed = JSON.parse(cached);
+        // Guard against legacy/mismatched cache shapes so malformed entries never corrupt tenant state
+        if (parsed && typeof parsed === 'object' && parsed.id === tenantId && !('tenantData' in parsed)) {
+          recordLatency('AUTH', 'session', 'request_latency', performance.now() - startTime, false, { cacheHit: true });
+          return parsed as Tenant;
+        }
       }
     } catch (e) {
       console.error('[getTenantServer] Redis read error:', e);
@@ -46,7 +53,7 @@ export const getTenantServer = cache(async (): Promise<Tenant | null> => {
 
     const tenantData = tenantResult.data;
     const waArray = tenantData.whatsapp_accounts;
-    let whatsappAccount = Array.isArray(waArray) && waArray.length > 0 ? waArray[0] : null;
+    const whatsappAccount = Array.isArray(waArray) && waArray.length > 0 ? waArray[0] : null;
 
     // Auto-check live status with Meta if pending
     if (whatsappAccount && whatsappAccount.provider === 'META' && whatsappAccount.phone_number_id && whatsappAccount.access_token && whatsappAccount.status !== 'CONNECTED') {
@@ -161,7 +168,7 @@ export const getTenantServer = cache(async (): Promise<Tenant | null> => {
     };
 
     // 2. Cache in Redis for 5 minutes (300 seconds)
-    if (connection && connection.status === 'ready') {
+    if (isRedisReady(connection)) {
       try {
         await connection.set(cacheKey, JSON.stringify(fullTenant), 'EX', 300);
       } catch (e) {
@@ -169,8 +176,10 @@ export const getTenantServer = cache(async (): Promise<Tenant | null> => {
       }
     }
 
+    recordLatency('AUTH', 'session', 'db_latency', performance.now() - startTime, false, { cacheHit: false });
     return fullTenant;
   } catch (err) {
+    recordLatency('AUTH', 'session', 'db_latency', performance.now() - startTime, true);
     console.error('[getTenantServer] unexpected error:', err);
     return null;
   }
