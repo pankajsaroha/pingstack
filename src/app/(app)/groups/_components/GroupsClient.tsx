@@ -5,8 +5,6 @@ import { Plus, Folder, Trash2, Loader2 } from 'lucide-react';
 import Toast from '@/components/Toast';
 import GroupCard from './GroupCard';
 
-import * as XLSX from 'xlsx';
-
 const GroupDetailModal = lazy(() => import('./GroupDetailModal'));
 const ImportModal = lazy(() => import('./ImportModal'));
 const ExportFormatModal = lazy(() => import('./ExportFormatModal'));
@@ -156,6 +154,7 @@ export default function GroupsClient({ initialGroups }: GroupsClientProps) {
       const safeName = (group.name || 'group').toLowerCase().replace(/[^a-z0-9]/g, '_');
 
       if (format === 'xlsx') {
+        const XLSX = await import('xlsx');
         const exportData = contacts.map((c: any) => ({
           "Name": c.name || 'Anonymous',
           "Phone Number": c.phone_number || ''

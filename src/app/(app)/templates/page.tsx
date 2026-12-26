@@ -14,22 +14,23 @@ export default async function TemplatesPage() {
     redirect('/login');
   }
 
-  // Enforce server-side workspace RBAC before querying or rendering templates data
-  if (userId) {
-    const auth = await getUserWorkspaceAuthServer(userId, tenantId);
-    if (!auth.isAuthorized || !auth.permissions.templates_view) {
-      redirect('/dashboard');
-    }
-  }
-
-  const [tenant, templates] = await Promise.all([
+  // Resolve workspace auth & tenant in parallel before fetching module data
+  const [auth, tenant] = await Promise.all([
+    userId ? getUserWorkspaceAuthServer(userId, tenantId) : Promise.resolve(null),
     getTenantServer(),
-    getTemplatesServer(tenantId)
   ]);
 
   if (!tenant) {
     redirect('/login');
   }
+
+  // Enforce server-side workspace RBAC before querying or rendering templates data
+  if (auth && (!auth.isAuthorized || !auth.permissions.templates_view)) {
+    redirect('/dashboard');
+  }
+
+  const wabaId = tenant.whatsapp_account?.business_id ?? '';
+  const templates = await getTemplatesServer(tenantId, false, wabaId);
 
   return (
     <TemplatesClient

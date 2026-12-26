@@ -1,10 +1,74 @@
-// PingStack Web Push Service Worker v2.3
-self.addEventListener('install', (event) => {
+// PingStack Web Push & Immutable Static Asset Service Worker v2.4
+const STATIC_CACHE_PREFIX = 'pingstack-static-';
+const STATIC_CACHE_NAME = 'pingstack-static-v1';
+
+/**
+ * Strictly allowlist ONLY immutable, content-hashed Next.js static assets under /_next/static/.
+ * NEVER cache API responses, authenticated HTML, RSC payloads, Supabase requests, or private pages.
+ */
+function isCacheableStaticAsset(request) {
+  if (!request || request.method !== 'GET') return false;
+  if (request.mode === 'navigate') return false;
+
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return false;
+  }
+
+  if (url.origin !== self.location.origin) return false;
+  if (!url.pathname.startsWith('/_next/static/')) return false;
+  if (url.pathname.startsWith('/api/')) return false;
+  return true;
+}
+
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      try {
+        const cacheNames = await caches.keys();
+        await Promise.all(
+          cacheNames
+            .filter((name) => name.startsWith(STATIC_CACHE_PREFIX) && name !== STATIC_CACHE_NAME)
+            .map((name) => caches.delete(name))
+        );
+      } catch (err) {
+        console.warn('[SW] Cache cleanup warning:', err);
+      }
+      await self.clients.claim();
+    })()
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  if (!isCacheableStaticAsset(event.request)) {
+    return;
+  }
+
+  event.respondWith(
+    (async () => {
+      try {
+        const cache = await caches.open(STATIC_CACHE_NAME);
+        const cached = await cache.match(event.request);
+        if (cached) {
+          return cached;
+        }
+
+        const networkResponse = await fetch(event.request);
+        if (networkResponse && networkResponse.ok && networkResponse.type === 'basic' && networkResponse.status === 200) {
+          cache.put(event.request, networkResponse.clone()).catch(() => null);
+        }
+        return networkResponse;
+      } catch {
+        return fetch(event.request);
+      }
+    })()
+  );
 });
 
 self.addEventListener('push', (event) => {

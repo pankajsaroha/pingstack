@@ -18,21 +18,29 @@ export async function invalidateTemplatesCache(tenantId: string): Promise<void> 
   }
 }
 
-async function fetchTemplatesServer(tenantId: string, onlyApproved = false): Promise<Template[]> {
+async function fetchTemplatesServer(
+  tenantId: string,
+  onlyApproved = false,
+  preloadedWabaId?: string | null
+): Promise<Template[]> {
   if (!tenantId || !db) return [];
 
-  // Get connected WABA ID
+  // Reuse already-resolved WABA ID from tenant when provided to avoid a redundant DB lookup before Redis
   let wabaId = '';
-  try {
-    const { data: waAccount } = await db
-      .from('whatsapp_accounts')
-      .select('business_id')
-      .eq('tenant_id', tenantId)
-      .eq('provider', 'META')
-      .maybeSingle();
-    wabaId = waAccount?.business_id || '';
-  } catch (e) {
-    console.warn('[getTemplatesServer] WABA lookup error:', e);
+  if (preloadedWabaId !== undefined) {
+    wabaId = preloadedWabaId || '';
+  } else {
+    try {
+      const { data: waAccount } = await db
+        .from('whatsapp_accounts')
+        .select('business_id')
+        .eq('tenant_id', tenantId)
+        .eq('provider', 'META')
+        .maybeSingle();
+      wabaId = waAccount?.business_id || '';
+    } catch (e) {
+      console.warn('[getTemplatesServer] WABA lookup error:', e);
+    }
   }
 
   const cacheKey = `templates:${tenantId}:${wabaId}:${onlyApproved ? 'approved' : 'all'}`;

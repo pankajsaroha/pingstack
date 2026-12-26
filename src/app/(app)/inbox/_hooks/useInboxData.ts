@@ -5,19 +5,29 @@ import { dbPublic } from '@/lib/db';
 import { getRealtimeToken } from '@/lib/realtime-token';
 import { isFeatureAllowedForPlan } from '@/lib/plans';
 import {
+  type ConversationCursor,
+  type ConversationLike,
   type ConversationMessage,
   type MessagesState,
+  appendPaginatedConversations,
+  compareConversationsDesc,
   isResponseCurrent,
   mergePaginatedMessages,
+  mergePolledConversations,
   mergePolledMessages,
   messageMatchesConversation,
   normalizePhoneDigits,
   resolvePolledUnreadCount,
 } from './inbox-state-helpers';
 
+const CONVERSATIONS_PAGE_SIZE = 30;
+
 interface UseInboxDataProps {
   initialConversations: any[];
+  initialHasMoreConversations?: boolean;
+  initialNextConversationsCursor?: ConversationCursor | null;
   initialMessages?: any[];
+  hasStreamedInitialMessages?: boolean;
   initialContacts: any[];
   initialTemplates: any[];
   initialTeams?: any[];
@@ -28,7 +38,10 @@ interface UseInboxDataProps {
 
 export function useInboxData({
   initialConversations,
+  initialHasMoreConversations = false,
+  initialNextConversationsCursor = null,
   initialMessages = [],
+  hasStreamedInitialMessages = false,
   initialContacts,
   initialTemplates,
   initialTeams = [],
@@ -56,7 +69,14 @@ export function useInboxData({
 
   // ── UI states ────────────────────────────────────────────────────
   const [loading, setLoading] = useState(false);
-  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [loadingMessages, setLoadingMessages] = useState(
+    Boolean(hasStreamedInitialMessages && initialContactId && initialMessages.length === 0)
+  );
+  const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
+  const [hasMoreConversations, setHasMoreConversations] = useState<boolean>(initialHasMoreConversations);
+  const [nextConversationsCursor, setNextConversationsCursor] = useState<ConversationCursor | null>(
+    initialNextConversationsCursor
+  );
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -90,7 +110,7 @@ export function useInboxData({
   const pollMessagesAbortRef = useRef<AbortController | null>(null);
   const initialSelectionMade = useRef(initialConversations.length > 0);
   const initialMessagesLoadedRef = useRef<boolean>(
-    initialMessages.length > 0 && initialContactId !== null
+    (initialMessages.length > 0 || hasStreamedInitialMessages) && initialContactId !== null
   );
   const activeContactIdRef = useRef<string | null>(activeContactId);
   const conversationsRef = useRef<any[]>(conversations);
@@ -375,17 +395,87 @@ export function useInboxData({
     }
   }, [scrollToBottom, transitionToConversation]);
 
+  const loadingMoreConversationsRef = useRef<boolean>(false);
+  const nextConversationsCursorRef = useRef<ConversationCursor | null>(initialNextConversationsCursor);
+
+  useEffect(() => {
+    nextConversationsCursorRef.current = nextConversationsCursor;
+  }, [nextConversationsCursor]);
+
+  // Commit streamed initial SSR messages ONLY if user has not already switched to another conversation
+  const handleInitialMessagesStreamed = useCallback(
+    (contactId: string, streamedMessages: ConversationMessage[]) => {
+      if (!contactId) return;
+      if (activeContactIdRef.current !== contactId || fetchSeqRef.current !== 0) {
+        return;
+      }
+      const items = Array.isArray(streamedMessages) ? streamedMessages : [];
+      setMessagesState({ contactId, items });
+      if (items.length < 20) {
+        hasMoreRef.current = false;
+        setHasMore(false);
+      }
+      loadingMessagesRef.current = false;
+      setLoadingMessages(false);
+      void markAsRead(contactId);
+      setTimeout(() => {
+        if (activeContactIdRef.current === contactId) {
+          scrollToBottom('auto');
+        }
+      }, 50);
+    },
+    [markAsRead, scrollToBottom]
+  );
+
+  // ── Load next page of older conversations using composite cursor (createdAt, id) ──
+  const handleLoadMoreConversations = useCallback(async () => {
+    const cursor = nextConversationsCursorRef.current;
+    if (!cursor || loadingMoreConversationsRef.current) return;
+
+    loadingMoreConversationsRef.current = true;
+    setLoadingMoreConversations(true);
+    try {
+      const params = new URLSearchParams({
+        paginated: '1',
+        limit: String(CONVERSATIONS_PAGE_SIZE),
+        cursorCreatedAt: cursor.createdAt,
+        cursorId: cursor.id,
+      });
+      const res = await fetch(`/api/chat/conversations?${params.toString()}`, {
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const payload = await res.json();
+        const nextPage: ConversationLike[] = Array.isArray(payload) ? payload : (payload?.conversations || []);
+        setConversations((prev) => appendPaginatedConversations(prev, nextPage));
+        const nextHasMore = !Array.isArray(payload) ? Boolean(payload?.hasMore) : false;
+        const nextCursor: ConversationCursor | null = !Array.isArray(payload) ? (payload?.nextCursor || null) : null;
+        setHasMoreConversations(nextHasMore);
+        setNextConversationsCursor(nextCursor);
+      }
+    } catch (e) {
+      console.error('Failed to load older conversations:', e);
+    } finally {
+      loadingMoreConversationsRef.current = false;
+      setLoadingMoreConversations(false);
+    }
+  }, []);
+
   // ── Fallback polling data fetchers (strictly guarded against stale conversation overwrites) ──
   const fetchStatusAndData = useCallback(async () => {
     const pollStartedAt = Date.now();
     try {
-      const convsRes = await fetch('/api/chat/conversations', { credentials: 'include' });
+      const convsRes = await fetch(
+        `/api/chat/conversations?paginated=1&limit=${CONVERSATIONS_PAGE_SIZE}`,
+        { credentials: 'include' }
+      );
       if (convsRes.ok) {
-        const data: any[] = await convsRes.json();
+        const payload = await convsRes.json();
+        const rawPage1: ConversationLike[] = Array.isArray(payload) ? payload : (payload?.conversations || []);
 
         // Reconcile optimistic assignments AND recently confirmed read state so stale polls
         // started before markAsRead completed never resurrect cleared unread badges
-        const merged = data.map((conv: any) => {
+        const reconciledPage1 = rawPage1.map((conv) => {
           const pending = pendingAssignmentsRef.current.get(conv.contact.id);
           const reconciledUnread = resolvePolledUnreadCount(
             conv.contact.id,
@@ -401,12 +491,28 @@ export function useInboxData({
           };
         });
 
-        setConversations(merged);
+        let nextMergedList: ConversationLike[] = reconciledPage1;
+        setConversations((prev) => {
+          const merged = mergePolledConversations(prev, reconciledPage1, CONVERSATIONS_PAGE_SIZE);
+          nextMergedList = merged;
+          return merged;
+        });
+
+        // Update Page 1 pagination cursor only if user has not already loaded older pages
+        if (!Array.isArray(payload) && conversationsRef.current.length <= CONVERSATIONS_PAGE_SIZE) {
+          setHasMoreConversations(Boolean(payload?.hasMore));
+          setNextConversationsCursor(payload?.nextCursor || null);
+        }
+
         const currentActive = activeContactIdRef.current;
-        if (!currentActive && merged.length > 0 && !initialSelectionMade.current) {
+        if (!currentActive && nextMergedList.length > 0 && !initialSelectionMade.current) {
           initialSelectionMade.current = true;
-          transitionToConversation(merged[0].contact.id);
-        } else if (currentActive && !merged.some((c: any) => c.contact?.id === currentActive)) {
+          transitionToConversation(nextMergedList[0].contact.id);
+        } else if (
+          currentActive &&
+          reconciledPage1.length < CONVERSATIONS_PAGE_SIZE &&
+          !nextMergedList.some((c) => c.contact?.id === currentActive)
+        ) {
           // If active conversation is no longer present in authorized conversations list, clear selection
           transitionToConversation(null);
           setShowChatOnMobile(false);
@@ -650,9 +756,7 @@ export function useInboxData({
           latestMessage,
           unreadCount,
         };
-        return next.sort(
-          (a, b) => new Date(b.latestMessage.created_at).getTime() - new Date(a.latestMessage.created_at).getTime()
-        );
+        return next.sort(compareConversationsDesc);
       });
     };
 
@@ -1049,6 +1153,8 @@ export function useInboxData({
     setActiveTeamId,
     loading,
     loadingMessages,
+    loadingMoreConversations,
+    hasMoreConversations,
     sending,
     uploading,
     loadingMore,
@@ -1078,6 +1184,8 @@ export function useInboxData({
 
     // handlers
     handleScroll,
+    handleInitialMessagesStreamed,
+    handleLoadMoreConversations,
     handleSelectContact,
     handleSendMessage,
     handleSendTemplate,

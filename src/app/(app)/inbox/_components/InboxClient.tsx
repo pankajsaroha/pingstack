@@ -1,6 +1,8 @@
 'use client';
 
+import { Suspense, use, useEffect } from 'react';
 import { useInboxData } from '../_hooks/useInboxData';
+import type { ConversationCursor, ConversationMessage } from '../_hooks/inbox-state-helpers';
 import ConversationList from './ConversationList';
 import ChatThread from './ChatThread';
 import Toast from '@/components/Toast';
@@ -9,7 +11,11 @@ import { MessageCircle, Search, X, AlertCircle } from 'lucide-react';
 
 interface InboxClientProps {
   initialConversations: any[];
+  initialHasMoreConversations?: boolean;
+  initialNextConversationsCursor?: ConversationCursor | null;
   initialMessages?: any[];
+  initialMessagesContactId?: string | null;
+  initialMessagesPromise?: Promise<ConversationMessage[]>;
   initialContacts: any[];
   initialTemplates: any[];
   initialTeams?: any[];
@@ -18,9 +24,29 @@ interface InboxClientProps {
   tenant: any;
 }
 
+function InitialMessagesStreamBridge({
+  contactId,
+  promise,
+  onResolved,
+}: {
+  contactId: string;
+  promise: Promise<ConversationMessage[]>;
+  onResolved: (contactId: string, messages: ConversationMessage[]) => void;
+}) {
+  const resolved = use(promise);
+  useEffect(() => {
+    onResolved(contactId, resolved);
+  }, [contactId, resolved, onResolved]);
+  return null;
+}
+
 export default function InboxClient({
   initialConversations,
+  initialHasMoreConversations = false,
+  initialNextConversationsCursor = null,
   initialMessages = [],
+  initialMessagesContactId = null,
+  initialMessagesPromise,
   initialContacts,
   initialTemplates,
   initialTeams = [],
@@ -28,6 +54,7 @@ export default function InboxClient({
   teamsEnabled,
   tenant,
 }: InboxClientProps) {
+  const hasStreamedInitialMessages = Boolean(initialMessagesPromise && initialMessagesContactId);
   const {
     conversations,
     allContacts,
@@ -41,6 +68,8 @@ export default function InboxClient({
     activeTeamId,
     setActiveTeamId,
     loadingMessages,
+    loadingMoreConversations,
+    hasMoreConversations,
     sending,
     uploading,
     loadingMore,
@@ -67,6 +96,8 @@ export default function InboxClient({
     fileInputRef,
 
     handleScroll,
+    handleInitialMessagesStreamed,
+    handleLoadMoreConversations,
     handleSelectContact,
     handleSendMessage,
     handleSendTemplate,
@@ -79,7 +110,10 @@ export default function InboxClient({
     handleAssignConversation,
   } = useInboxData({
     initialConversations,
+    initialHasMoreConversations,
+    initialNextConversationsCursor,
     initialMessages,
+    hasStreamedInitialMessages,
     initialContacts,
     initialTemplates,
     initialTeams,
@@ -138,6 +172,15 @@ export default function InboxClient({
 
   return (
     <div className="flex-1 min-h-0 h-full flex bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl shadow-2xs overflow-hidden mx-0 w-full">
+      {initialMessagesPromise && initialMessagesContactId && (
+        <Suspense fallback={null}>
+          <InitialMessagesStreamBridge
+            contactId={initialMessagesContactId}
+            promise={initialMessagesPromise}
+            onResolved={handleInitialMessagesStreamed}
+          />
+        </Suspense>
+      )}
       {/* Left panel — conversation list */}
       <div className={`${showChatOnMobile ? 'hidden md:flex' : 'flex'} w-full md:w-80 lg:w-96 flex-col border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/50`}>
         {/* Panel header */}
@@ -186,6 +229,9 @@ export default function InboxClient({
           onSearchChange={setSearchQuery}
           onSelectContact={handleSelectContact}
           onDeleteConversation={handleDeleteConversation}
+          hasMoreConversations={hasMoreConversations}
+          loadingMoreConversations={loadingMoreConversations}
+          onLoadMoreConversations={handleLoadMoreConversations}
         />
       </div>
 

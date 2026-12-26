@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo, lazy, Suspense } from 'react';
+import { useState, useEffect, useMemo, useCallback, lazy, Suspense, use } from 'react';
 import { Trash2, Send, Plus, Loader2, Globe } from 'lucide-react';
 import Toast from '@/components/Toast';
 import ContactsTable from './ContactsTable';
@@ -16,18 +16,39 @@ import GoogleDuplicateModal from './GoogleDuplicateModal';
 
 interface ContactsClientProps {
   initialContacts: { contacts: Contact[]; totalCount: number };
-  initialTemplates: Template[];
+  initialTemplates?: Template[];
+  templatesPromise?: Promise<Template[]>;
+}
+
+function ContactsTemplatesBridge({
+  promise,
+  onResolved,
+}: {
+  promise: Promise<Template[]>;
+  onResolved: (templates: Template[]) => void;
+}) {
+  const resolved = use(promise);
+  useEffect(() => {
+    onResolved(resolved);
+  }, [resolved, onResolved]);
+  return null;
 }
 
 export default function ContactsClient({
   initialContacts,
-  initialTemplates,
+  initialTemplates = [],
+  templatesPromise,
 }: ContactsClientProps) {
   const [pageSize, setPageSize] = useState<number>(10);
   const [allContactsPool, setAllContactsPool] = useState<Contact[]>(
     Array.isArray(initialContacts) ? initialContacts : (initialContacts.contacts || [])
   );
-  const [templates] = useState<Template[]>(initialTemplates);
+  const [templates, setTemplates] = useState<Template[]>(initialTemplates);
+  const handleStreamedTemplates = useCallback((resolved: Template[]) => {
+    if (Array.isArray(resolved)) {
+      setTemplates(resolved);
+    }
+  }, []);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
@@ -555,6 +576,14 @@ export default function ContactsClient({
             setPendingAccessToken(null);
           }}
         />
+      )}
+      {templatesPromise && (
+        <Suspense fallback={null}>
+          <ContactsTemplatesBridge
+            promise={templatesPromise}
+            onResolved={handleStreamedTemplates}
+          />
+        </Suspense>
       )}
       {showSendModal && (
         <Suspense fallback={
