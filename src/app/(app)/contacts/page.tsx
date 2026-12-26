@@ -15,28 +15,31 @@ export default async function ContactsPage() {
     redirect('/login');
   }
 
-  // Enforce server-side workspace RBAC before querying or rendering contacts data
-  if (userId) {
-    const auth = await getUserWorkspaceAuthServer(userId, tenantId);
-    if (!auth.isAuthorized || !auth.permissions.contacts_view) {
-      redirect('/dashboard');
-    }
-  }
-
-  const [tenant, contactsResult, templates] = await Promise.all([
+  // Resolve workspace auth & tenant in parallel before fetching module data
+  const [auth, tenant] = await Promise.all([
+    userId ? getUserWorkspaceAuthServer(userId, tenantId) : Promise.resolve(null),
     getTenantServer(),
-    getContactsServer(tenantId, 10),
-    getTemplatesServer(tenantId)
   ]);
 
   if (!tenant) {
     redirect('/login');
   }
 
+  // Enforce server-side workspace RBAC before querying or rendering contacts data
+  if (auth && (!auth.isAuthorized || !auth.permissions.contacts_view)) {
+    redirect('/dashboard');
+  }
+
+  // Start Templates lookup for SendTemplateModal in parallel, but stream it so Contacts renders first
+  const wabaId = tenant.whatsapp_account?.business_id ?? '';
+  const templatesPromise = getTemplatesServer(tenantId, false, wabaId).catch(() => []);
+  const contactsResult = await getContactsServer(tenantId, 10);
+
   return (
     <ContactsClient
       initialContacts={contactsResult}
-      initialTemplates={templates}
+      initialTemplates={[]}
+      templatesPromise={templatesPromise}
     />
   );
 }

@@ -58,6 +58,26 @@ export function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 /**
+ * Passively register the service worker during app startup without prompting for
+ * notification permissions or interfering with Web Push subscriptions.
+ */
+export async function registerServiceWorkerPassively(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+  try {
+    const existing = await navigator.serviceWorker.getRegistration('/');
+    if (existing) {
+      return existing;
+    }
+    return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  } catch (err) {
+    console.warn('[SW] Passive registration skipped:', err);
+    return null;
+  }
+}
+
+/**
  * Register Service Worker and subscribe to Web Push
  */
 export async function subscribeToWebPush(): Promise<{ success: boolean; error?: string }> {

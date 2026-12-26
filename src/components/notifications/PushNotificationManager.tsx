@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { 
   getPlatformInfo, 
+  registerServiceWorkerPassively,
   subscribeToWebPush, 
   PlatformInfo 
 } from '@/lib/push-client';
@@ -92,8 +93,10 @@ export function PushNotificationManager() {
     };
   }, []);
 
-  // 2. CHECK NOTIFICATION PERMISSION & PLATFORM ON MOUNT
+  // 2. PASSIVE SERVICE WORKER REGISTRATION & NOTIFICATION PERMISSION CHECK ON MOUNT
   useEffect(() => {
+    void registerServiceWorkerPassively();
+
     const info = getPlatformInfo();
     setPlatform(info);
 

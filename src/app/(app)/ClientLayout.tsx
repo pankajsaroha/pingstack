@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import { Sidebar } from '@/components/Sidebar';
 import { Menu, X, AlertTriangle, LogOut, Loader2, Sparkles } from 'lucide-react';
 import { usePathname } from 'next/navigation';
@@ -8,12 +8,17 @@ import { setSupabaseSession } from '@/lib/db';
 import { clearUserInvitationsCache } from '@/lib/user-invitations-client';
 import { TenantProvider, TenantContextValue } from '@/context/tenant-context';
 import { PingstackAssistant } from '@/components/assistant/PingstackAssistant';
-import { FeedbackModal } from '@/components/feedback/FeedbackModal';
-import { SiteTour } from '@/components/tour/SiteTour';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { PushNotificationManager } from '@/components/notifications/PushNotificationManager';
 import { WorkspaceSwitcher } from '@/components/workspace/WorkspaceSwitcher';
 import TimezoneSync from '@/components/TimezoneSync';
+
+const FeedbackModal = lazy(() =>
+  import('@/components/feedback/FeedbackModal').then((m) => ({ default: m.FeedbackModal }))
+);
+const SiteTour = lazy(() =>
+  import('@/components/tour/SiteTour').then((m) => ({ default: m.SiteTour }))
+);
 
 interface ClientLayoutProps {
   tenant: TenantContextValue['tenant'] | null;
@@ -318,18 +323,26 @@ export default function ClientLayout({ tenant, children }: ClientLayoutProps) {
           onStartTour={() => setIsTourOpen(true)}
         />
 
-        {/* Global Feedback Modal */}
-        <FeedbackModal
-          isOpen={isFeedbackOpen}
-          onClose={() => setIsFeedbackOpen(false)}
-        />
+        {/* Global Feedback Modal (lazy-loaded only when opened) */}
+        {isFeedbackOpen && (
+          <Suspense fallback={null}>
+            <FeedbackModal
+              isOpen={isFeedbackOpen}
+              onClose={() => setIsFeedbackOpen(false)}
+            />
+          </Suspense>
+        )}
 
-        {/* Guided First-Time User Site Tour */}
-        <SiteTour
-          isOpen={isTourOpen}
-          onClose={() => setIsTourOpen(false)}
-          isConnected={isConnected}
-        />
+        {/* Guided First-Time User Site Tour (lazy-loaded only when triggered) */}
+        {isTourOpen && (
+          <Suspense fallback={null}>
+            <SiteTour
+              isOpen={isTourOpen}
+              onClose={() => setIsTourOpen(false)}
+              isConnected={isConnected}
+            />
+          </Suspense>
+        )}
 
         {/* Web Push Notification Manager & Presence Heartbeat */}
         <PushNotificationManager />

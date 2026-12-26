@@ -1,9 +1,12 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { usePathname } from 'next/navigation';
-import { AssistantPanel } from './AssistantPanel';
 import { Sparkles, X } from 'lucide-react';
+
+const AssistantPanel = lazy(() =>
+  import('./AssistantPanel').then((m) => ({ default: m.AssistantPanel }))
+);
 
 export function PingstackAssistant({
   onOpenFeedback,
@@ -73,15 +76,19 @@ export function PingstackAssistant({
         </button>
       </div>
 
-      {/* Floating Panel */}
-      <AssistantPanel
-        key={pathname}
-        isOpen={isOpen}
-        onClose={() => setIsOpen(false)}
-        onMinimize={() => setIsOpen(false)}
-        onOpenFeedback={onOpenFeedback}
-        onStartTour={onStartTour}
-      />
+      {/* Floating Panel (lazy-loaded only when opened so help corpus never blocks hydration) */}
+      {isOpen && (
+        <Suspense fallback={null}>
+          <AssistantPanel
+            key={pathname}
+            isOpen={isOpen}
+            onClose={() => setIsOpen(false)}
+            onMinimize={() => setIsOpen(false)}
+            onOpenFeedback={onOpenFeedback}
+            onStartTour={onStartTour}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

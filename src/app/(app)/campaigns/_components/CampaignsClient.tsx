@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, lazy, Suspense } from 'react';
+import { useState, useEffect, useCallback, lazy, Suspense, use } from 'react';
 import { Plus, Send, Loader2, ChevronDown, RefreshCw } from 'lucide-react';
 import Toast from '@/components/Toast';
 import ConfirmDeleteModal from '@/components/ConfirmDeleteModal';
@@ -9,27 +9,54 @@ import CampaignCard from './CampaignCard';
 const CreateCampaignModal = lazy(() => import('./CreateCampaignModal'));
 const CampaignReport = lazy(() => import('./CampaignReport'));
 
+interface CampaignModalDeps {
+  templates: any[];
+  groups: any[];
+  contacts: any[];
+}
+
 interface CampaignsClientProps {
   tenant: any;
   planType: string;
   initialCampaigns: any[];
-  initialTemplates: any[];
-  initialGroups: any[];
+  initialTemplates?: any[];
+  initialGroups?: any[];
   initialContacts?: any[];
+  modalDepsPromise?: Promise<CampaignModalDeps>;
+}
+
+function CampaignModalDepsBridge({
+  promise,
+  onResolved,
+}: {
+  promise: Promise<CampaignModalDeps>;
+  onResolved: (deps: CampaignModalDeps) => void;
+}) {
+  const resolved = use(promise);
+  useEffect(() => {
+    onResolved(resolved);
+  }, [resolved, onResolved]);
+  return null;
 }
 
 export default function CampaignsClient({
   tenant,
   planType,
   initialCampaigns,
-  initialTemplates,
-  initialGroups,
+  initialTemplates = [],
+  initialGroups = [],
   initialContacts = [],
+  modalDepsPromise,
 }: CampaignsClientProps) {
   const [campaigns, setCampaigns] = useState<any[]>(initialCampaigns);
-  const [templates] = useState<any[]>(initialTemplates);
-  const [groups] = useState<any[]>(initialGroups);
+  const [templates, setTemplates] = useState<any[]>(initialTemplates);
+  const [groups, setGroups] = useState<any[]>(initialGroups);
   const [contacts, setContacts] = useState<any[]>(initialContacts);
+  const handleStreamedModalDeps = useCallback((deps: CampaignModalDeps) => {
+    if (Array.isArray(deps.templates)) setTemplates(deps.templates);
+    if (Array.isArray(deps.groups)) setGroups(deps.groups);
+    if (Array.isArray(deps.contacts)) setContacts(deps.contacts);
+  }, []);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
@@ -352,6 +379,16 @@ export default function CampaignsClient({
           setDeleteCampaignMessages(false);
         }}
       />
+
+      {/* Non-blocking streamed modal dependencies (Templates, Groups, Contacts) */}
+      {modalDepsPromise && (
+        <Suspense fallback={null}>
+          <CampaignModalDepsBridge
+            promise={modalDepsPromise}
+            onResolved={handleStreamedModalDeps}
+          />
+        </Suspense>
+      )}
 
       {/* Create Modal */}
       {showModal && (

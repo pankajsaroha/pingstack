@@ -17,35 +17,44 @@ export default async function CampaignsPage() {
     redirect('/login');
   }
 
-  // Enforce server-side workspace RBAC before querying or reading cached campaign data
-  const auth = await getUserWorkspaceAuthServer(userId, tenantId);
-  if (!auth.isAuthorized || !auth.permissions.campaigns_view) {
-    redirect('/dashboard');
-  }
-
-  // Fetch tenant, campaigns, templates, groups, and contacts in parallel
-  const [tenant, campaigns, templates, groups, rawContacts] = await Promise.all([
+  // Resolve workspace auth & tenant in parallel before fetching module data
+  const [auth, tenant] = await Promise.all([
+    getUserWorkspaceAuthServer(userId, tenantId),
     getTenantServer(),
-    getCampaignsServer(tenantId),
-    getTemplatesServer(tenantId, true),
-    getGroupsServer(tenantId),
-    getContactsServer(tenantId, 100)
   ]);
 
   if (!tenant) {
     redirect('/login');
   }
 
-  const contacts = Array.isArray(rawContacts) ? rawContacts : (rawContacts?.contacts || []);
+  // Enforce server-side workspace RBAC before querying or reading cached campaign data
+  if (!auth.isAuthorized || !auth.permissions.campaigns_view) {
+    redirect('/dashboard');
+  }
+
+  // Start CreateCampaignModal dependencies in parallel, but stream them so the campaign list renders first
+  const wabaId = tenant.whatsapp_account?.business_id ?? '';
+  const modalDepsPromise = Promise.all([
+    getTemplatesServer(tenantId, true, wabaId).catch(() => []),
+    getGroupsServer(tenantId).catch(() => []),
+    getContactsServer(tenantId, 100).catch(() => []),
+  ]).then(([templates, groups, rawContacts]) => ({
+    templates: templates || [],
+    groups: groups || [],
+    contacts: Array.isArray(rawContacts) ? rawContacts : (rawContacts?.contacts || []),
+  }));
+
+  const campaigns = await getCampaignsServer(tenantId);
 
   return (
     <CampaignsClient
       tenant={tenant}
       planType={tenant.plan_type || 'starter'}
       initialCampaigns={campaigns || []}
-      initialTemplates={templates || []}
-      initialGroups={groups || []}
-      initialContacts={contacts || []}
+      initialTemplates={[]}
+      initialGroups={[]}
+      initialContacts={[]}
+      modalDepsPromise={modalDepsPromise}
     />
   );
 }

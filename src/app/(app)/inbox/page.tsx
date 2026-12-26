@@ -33,18 +33,20 @@ export default async function InboxPage() {
   // Evaluate canonical server-side teams entitlement without extra DB query
   const teamsEnabled = await isFeatureAllowed(tenantId, 'teams', tenant);
 
-  // Pre-load first page of messages for initial selected conversation so chat renders with list
+  // Stream initial messages for the top conversation so the conversation list renders immediately
   const firstContactId = conversations.length > 0 ? conversations[0].contact.id : null;
-  const initialMessages = firstContactId
-    ? await getInitialMessagesServer(tenantId, firstContactId, 20)
-    : [];
+  const initialMessagesPromise = firstContactId
+    ? getInitialMessagesServer(tenantId, firstContactId, 20).catch(() => [])
+    : undefined;
 
   return (
     <InboxClient
       initialConversations={conversations}
       initialHasMoreConversations={conversationsPage.hasMore}
       initialNextConversationsCursor={conversationsPage.nextCursor}
-      initialMessages={initialMessages}
+      initialMessages={[]}
+      initialMessagesContactId={firstContactId}
+      initialMessagesPromise={initialMessagesPromise}
       initialContacts={[]}
       initialTemplates={[]}
       initialTeams={[]}

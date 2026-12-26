@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import Link from 'next/link';
 import { 
   Building2, 
@@ -26,14 +26,17 @@ import {
   Upload,
   X,
   RefreshCw,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Lock,
+  Users
 } from 'lucide-react';
 import { useTenant } from '@/context/tenant-context';
 import { getPlatformInfo, PlatformInfo } from '@/lib/push-client';
-import { PLANS, getActivePlanType, PLAN_CONFIGS } from '@/lib/plans';
-import TeamManagementSection from './_components/TeamManagementSection';
+import { PLANS, getActivePlanType, PLAN_CONFIGS, isFeatureAllowedForPlan } from '@/lib/plans';
 import { PendingInvitationsCard } from '@/components/workspace/PendingInvitationsCard';
 import { clearUserInvitationsCache } from '@/lib/user-invitations-client';
+
+const TeamManagementSection = lazy(() => import('./_components/TeamManagementSection'));
 
 export default function WorkspaceSettingsPage() {
   const { tenant, refreshTenant } = useTenant();
@@ -207,6 +210,10 @@ export default function WorkspaceSettingsPage() {
   };
 
   const planType = getActivePlanType(tenant?.plan_type);
+  const canAccessTeamManagement =
+    isFeatureAllowedForPlan(tenant?.plan_type, 'teams') ||
+    tenant?.user_role === 'admin' ||
+    tenant?.user_role === 'superadmin';
   const planLimits = PLANS[planType];
   const planConfig = PLAN_CONFIGS[planType];
   const isStandalone = platform?.isStandalone || false;
@@ -352,8 +359,47 @@ export default function WorkspaceSettingsPage() {
           </div>
         </form>
 
-        {/* Section 3: Teams & Workspace Members (Pro Feature) */}
-        <TeamManagementSection tenant={tenant} />
+        {/* Section 3: Teams & Workspace Members (Pro Feature — lazy-loaded only when entitled) */}
+        {canAccessTeamManagement ? (
+          <Suspense
+            fallback={
+              <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-2xl p-5 sm:p-6 shadow-2xs animate-pulse space-y-3">
+                <div className="h-5 w-48 bg-zinc-200 dark:bg-zinc-800 rounded" />
+                <div className="h-24 w-full bg-zinc-100 dark:bg-zinc-800/60 rounded-xl" />
+              </div>
+            }
+          >
+            <TeamManagementSection tenant={tenant} />
+          </Suspense>
+        ) : (
+          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-2xl p-5 sm:p-6 shadow-2xs space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800/60">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                  <Users className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-zinc-900 dark:text-white">Teams &amp; Workspace Members</h2>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">Multi-member teams, roles, and shared inbox queues</p>
+                </div>
+              </div>
+            </div>
+            <div className="p-5 rounded-xl border border-indigo-500/20 bg-indigo-500/5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">Pro Feature: Multi-member Teams &amp; Shared Inbox</span>
+                </div>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-lg leading-relaxed">
+                  Teams and conversation assignment allow multiple team members to collaborate on a single WhatsApp Business number under dedicated department queues.
+                </p>
+              </div>
+              <span className="px-3 py-1 rounded-lg text-xs font-bold bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 shrink-0">
+                Available on Pro
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Section 4: WhatsApp Connection & Business Profile */}
         <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-2xl p-5 sm:p-6 shadow-2xs space-y-5">

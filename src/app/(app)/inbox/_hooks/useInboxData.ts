@@ -27,6 +27,7 @@ interface UseInboxDataProps {
   initialHasMoreConversations?: boolean;
   initialNextConversationsCursor?: ConversationCursor | null;
   initialMessages?: any[];
+  hasStreamedInitialMessages?: boolean;
   initialContacts: any[];
   initialTemplates: any[];
   initialTeams?: any[];
@@ -40,6 +41,7 @@ export function useInboxData({
   initialHasMoreConversations = false,
   initialNextConversationsCursor = null,
   initialMessages = [],
+  hasStreamedInitialMessages = false,
   initialContacts,
   initialTemplates,
   initialTeams = [],
@@ -67,7 +69,9 @@ export function useInboxData({
 
   // ── UI states ────────────────────────────────────────────────────
   const [loading, setLoading] = useState(false);
-  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [loadingMessages, setLoadingMessages] = useState(
+    Boolean(hasStreamedInitialMessages && initialContactId && initialMessages.length === 0)
+  );
   const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
   const [hasMoreConversations, setHasMoreConversations] = useState<boolean>(initialHasMoreConversations);
   const [nextConversationsCursor, setNextConversationsCursor] = useState<ConversationCursor | null>(
@@ -106,7 +110,7 @@ export function useInboxData({
   const pollMessagesAbortRef = useRef<AbortController | null>(null);
   const initialSelectionMade = useRef(initialConversations.length > 0);
   const initialMessagesLoadedRef = useRef<boolean>(
-    initialMessages.length > 0 && initialContactId !== null
+    (initialMessages.length > 0 || hasStreamedInitialMessages) && initialContactId !== null
   );
   const activeContactIdRef = useRef<string | null>(activeContactId);
   const conversationsRef = useRef<any[]>(conversations);
@@ -397,6 +401,31 @@ export function useInboxData({
   useEffect(() => {
     nextConversationsCursorRef.current = nextConversationsCursor;
   }, [nextConversationsCursor]);
+
+  // Commit streamed initial SSR messages ONLY if user has not already switched to another conversation
+  const handleInitialMessagesStreamed = useCallback(
+    (contactId: string, streamedMessages: ConversationMessage[]) => {
+      if (!contactId) return;
+      if (activeContactIdRef.current !== contactId || fetchSeqRef.current !== 0) {
+        return;
+      }
+      const items = Array.isArray(streamedMessages) ? streamedMessages : [];
+      setMessagesState({ contactId, items });
+      if (items.length < 20) {
+        hasMoreRef.current = false;
+        setHasMore(false);
+      }
+      loadingMessagesRef.current = false;
+      setLoadingMessages(false);
+      void markAsRead(contactId);
+      setTimeout(() => {
+        if (activeContactIdRef.current === contactId) {
+          scrollToBottom('auto');
+        }
+      }, 50);
+    },
+    [markAsRead, scrollToBottom]
+  );
 
   // ── Load next page of older conversations using composite cursor (createdAt, id) ──
   const handleLoadMoreConversations = useCallback(async () => {
@@ -1155,6 +1184,7 @@ export function useInboxData({
 
     // handlers
     handleScroll,
+    handleInitialMessagesStreamed,
     handleLoadMoreConversations,
     handleSelectContact,
     handleSendMessage,
