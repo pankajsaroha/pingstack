@@ -21,12 +21,16 @@ interface ConversationListProps {
   onSearchChange: (q: string) => void;
   onSelectContact: (contactId: string) => void;
   onDeleteConversation?: (contactId: string) => void;
+  hasMoreConversations?: boolean;
+  loadingMoreConversations?: boolean;
+  onLoadMoreConversations?: () => void;
 }
 
 type ListElement =
   | { type: 'conversation'; key: string; data: any }
   | { type: 'header'; key: string; label: string }
-  | { type: 'contact'; key: string; data: any };
+  | { type: 'contact'; key: string; data: any }
+  | { type: 'load_more'; key: string };
 
 export default function ConversationList({
   conversations,
@@ -43,6 +47,9 @@ export default function ConversationList({
   onSearchChange,
   onSelectContact,
   onDeleteConversation,
+  hasMoreConversations = false,
+  loadingMoreConversations = false,
+  onLoadMoreConversations,
 }: ConversationListProps) {
   const [deleteConfirmContact, setDeleteConfirmContact] = useState<{ id: string; name: string; phone: string } | null>(null);
   const [teamDropdownOpen, setTeamDropdownOpen] = useState(false);
@@ -240,6 +247,13 @@ export default function ConversationList({
       });
     }
 
+    if (hasMoreConversations && onLoadMoreConversations && !searchQuery.trim()) {
+      listItems.push({
+        type: 'load_more',
+        key: 'load-more-conversations',
+      });
+    }
+
     // Pre-calculate heights (slightly larger if assignment chip present)
     const itemHeights = listItems.map((item) => {
       if (item.type === 'conversation') {
@@ -248,6 +262,7 @@ export default function ConversationList({
         return aTeam || aUser ? 92 : 82;
       }
       if (item.type === 'header') return 37;
+      if (item.type === 'load_more') return 56;
       return 72;
     });
 
@@ -257,7 +272,7 @@ export default function ConversationList({
       filteredConversationsCount: filteredConversations.length,
       matchingNewContactsCount: matchingNewContacts.length
     };
-  }, [conversations, allContacts, searchQuery, activeFilter, activeTeamId, currentUserId]);
+  }, [conversations, allContacts, searchQuery, activeFilter, activeTeamId, currentUserId, hasMoreConversations, onLoadMoreConversations, teams, members]);
 
   const renderListElement = (item: ListElement) => {
     if (item.type === 'conversation') {
@@ -440,6 +455,25 @@ export default function ConversationList({
           >
             Start Chat
           </span>
+        </div>
+      );
+    }
+
+    if (item.type === 'load_more') {
+      return (
+        <div
+          key={item.key}
+          className="px-4 py-2.5 flex items-center justify-center border-t border-zinc-100 dark:border-zinc-800/60"
+          style={{ height: 56 }}
+        >
+          <button
+            type="button"
+            disabled={loadingMoreConversations}
+            onClick={() => onLoadMoreConversations?.()}
+            className="w-full py-1.5 px-3 text-xs font-semibold rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {loadingMoreConversations ? 'Loading older conversations...' : 'Load older conversations'}
+          </button>
         </div>
       );
     }

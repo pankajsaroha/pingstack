@@ -527,26 +527,69 @@ export async function getWorkspaceInvitationsServer(tenantId: string): Promise<W
   return data.invitations;
 }
 
+const ASSIGNMENT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ASSIGNMENT_LOOKUP_BATCH_SIZE = 40;
+
 /**
- * Get conversation assignments for candidate contact IDs in a tenant.
+ * Get conversation assignments for candidate contact UUIDs in a tenant.
+ * - Filters to valid UUIDs (`conversation_assignments.contact_id` is UUID) so unknown phone keys never trigger Postgres 22P02.
+ * - Batches `.in('contact_id', batch)` into bounded chunks (40 IDs) to prevent oversized PostgREST URLs (HTTP 414).
+ * - Propagates database errors instead of silently returning an empty Map so Team Member callers fail closed.
+ * - Returns an empty Map ONLY when no candidate UUIDs exist or all batches succeed with 0 rows.
  */
 export async function getConversationAssignmentsServer(
   tenantId: string,
   contactIds: string[]
 ): Promise<Map<string, ConversationAssignment>> {
   const assignmentMap = new Map<string, ConversationAssignment>();
-  if (!db || !tenantId || contactIds.length === 0) return assignmentMap;
+  if (!tenantId) return assignmentMap;
 
-  try {
-    const { data: assignments, error } = await db
-      .from('conversation_assignments')
-      .select('*, teams(id, name, color), users(id, name, email)')
-      .eq('tenant_id', tenantId)
-      .in('contact_id', contactIds);
+  const uniqueUuidIds = Array.from(
+    new Set(contactIds.filter((id) => typeof id === 'string' && ASSIGNMENT_UUID_REGEX.test(id)))
+  );
+  if (uniqueUuidIds.length === 0) return assignmentMap;
 
-    if (error || !assignments) return assignmentMap;
+  if (!db) {
+    throw new Error('[getConversationAssignmentsServer] Database client unavailable');
+  }
+  const client = db;
 
-    assignments.forEach((a: any) => {
+  const batches: string[][] = [];
+  for (let i = 0; i < uniqueUuidIds.length; i += ASSIGNMENT_LOOKUP_BATCH_SIZE) {
+    batches.push(uniqueUuidIds.slice(i, i + ASSIGNMENT_LOOKUP_BATCH_SIZE));
+  }
+
+  const batchResults = await Promise.all(
+    batches.map(async (batch, batchIndex) => {
+      const { data: assignments, error } = await client
+        .from('conversation_assignments')
+        .select('*, teams(id, name, color), users(id, name, email)')
+        .eq('tenant_id', tenantId)
+        .in('contact_id', batch);
+
+      if (error) {
+        throw new Error(
+          `[getConversationAssignmentsServer] Assignment lookup failed (batch ${batchIndex + 1}/${batches.length}): ${error.message}`
+        );
+      }
+
+      return (assignments || []) as Array<{
+        id: string;
+        tenant_id: string;
+        contact_id: string;
+        team_id?: string | null;
+        assigned_user_id?: string | null;
+        status?: string;
+        teams?: { id: string; name: string; color?: string } | null;
+        users?: { id: string; name: string; email: string } | null;
+        created_at?: string;
+        updated_at?: string;
+      }>;
+    })
+  );
+
+  for (const assignments of batchResults) {
+    for (const a of assignments) {
       assignmentMap.set(a.contact_id, {
         id: a.id,
         tenant_id: a.tenant_id,
@@ -557,15 +600,12 @@ export async function getConversationAssignmentsServer(
         team: a.teams ? { id: a.teams.id, name: a.teams.name, color: a.teams.color } : null,
         assigned_user: a.users ? { id: a.users.id, name: a.users.name, email: a.users.email } : null,
         created_at: a.created_at,
-        updated_at: a.updated_at
+        updated_at: a.updated_at,
       });
-    });
-
-    return assignmentMap;
-  } catch (err) {
-    console.warn('[getConversationAssignmentsServer] warning:', err);
-    return assignmentMap;
+    }
   }
+
+  return assignmentMap;
 }
 
 /**

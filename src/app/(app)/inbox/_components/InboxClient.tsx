@@ -1,6 +1,7 @@
 'use client';
 
 import { useInboxData } from '../_hooks/useInboxData';
+import type { ConversationCursor } from '../_hooks/inbox-state-helpers';
 import ConversationList from './ConversationList';
 import ChatThread from './ChatThread';
 import Toast from '@/components/Toast';
@@ -9,6 +10,8 @@ import { MessageCircle, Search, X, AlertCircle } from 'lucide-react';
 
 interface InboxClientProps {
   initialConversations: any[];
+  initialHasMoreConversations?: boolean;
+  initialNextConversationsCursor?: ConversationCursor | null;
   initialMessages?: any[];
   initialContacts: any[];
   initialTemplates: any[];
@@ -20,6 +23,8 @@ interface InboxClientProps {
 
 export default function InboxClient({
   initialConversations,
+  initialHasMoreConversations = false,
+  initialNextConversationsCursor = null,
   initialMessages = [],
   initialContacts,
   initialTemplates,
@@ -41,6 +46,8 @@ export default function InboxClient({
     activeTeamId,
     setActiveTeamId,
     loadingMessages,
+    loadingMoreConversations,
+    hasMoreConversations,
     sending,
     uploading,
     loadingMore,
@@ -67,6 +74,7 @@ export default function InboxClient({
     fileInputRef,
 
     handleScroll,
+    handleLoadMoreConversations,
     handleSelectContact,
     handleSendMessage,
     handleSendTemplate,
@@ -79,6 +87,8 @@ export default function InboxClient({
     handleAssignConversation,
   } = useInboxData({
     initialConversations,
+    initialHasMoreConversations,
+    initialNextConversationsCursor,
     initialMessages,
     initialContacts,
     initialTemplates,
@@ -186,6 +196,9 @@ export default function InboxClient({
           onSearchChange={setSearchQuery}
           onSelectContact={handleSelectContact}
           onDeleteConversation={handleDeleteConversation}
+          hasMoreConversations={hasMoreConversations}
+          loadingMoreConversations={loadingMoreConversations}
+          onLoadMoreConversations={handleLoadMoreConversations}
         />
       </div>
 
